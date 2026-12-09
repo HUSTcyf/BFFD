@@ -143,7 +143,9 @@ memory/
 ├── test_scroll_deepseek.py    DeepSeek 滚动定位验证
 ├── memory.example/            记忆文件格式的占位示例
 ├── docs/IMPLEMENTATION.md     实现要点与踩坑记录
-└── ADBKeyboard.apk            灌中文用的输入法
+├── ADBKeyboard.apk            灌中文用的输入法（第三方，GPL-2.0）
+├── LICENSE                    MIT
+└── THIRD-PARTY-NOTICES.md     第三方组件的许可证声明
 ```
 
 ## 已知局限
@@ -159,6 +161,14 @@ memory/
   手动切回去即可，不影响对话流程（后续轮次走系统粘贴，不切输入法）。
 - **长文下很慢**。1.1 万字回答的无障碍树极其庞大，单次 `uiautomator dump`
   要几十秒。跑长文请留足时间，别中途打断。
+
+## 许可证
+
+本仓库代码以 [MIT](LICENSE) 授权。
+
+仓库里的 `ADBKeyboard.apk` 是第三方组件，来自
+[senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard)，采用 **GPL-2.0**，
+不属于 MIT 授权范围。详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 免责声明
 
