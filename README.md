@@ -46,6 +46,15 @@ adb install ADBKeyboard.apk
 python duel.py "程序员要不要写单元测试" 2 deepseek
 ```
 
+**手机设了锁屏密码的话**，脚本会在解锁这一步停下。两种办法：
+
+```bash
+# 办法一：设环境变量自动解锁（PIN 不会进仓库）
+PHONE_PIN=你的密码 python duel.py "主题" 2 deepseek
+
+# 办法二：先手动解锁手机，再跑
+```
+
 adb 不在 PATH 里时，设个环境变量（脚本也会自动探测几个常见安装位置）：
 
 ```bash
@@ -67,6 +76,10 @@ python duel.py <主题> [轮数] [发起方] [no-memory]
 | 轮数 | 最大往返轮数，默认 5 |
 | 发起方 | `deepseek` 或 `chatgpt`，默认 deepseek |
 | `no-memory` | 附加在末尾，关掉记忆注入和更新 |
+| `no-split` | 附加在末尾，不进分屏，两个 App 全屏轮流切换 |
+
+跑起来会自动：唤醒解锁 → 竖屏上下分屏（DeepSeek 上、ChatGPT 下）→
+两个 App 各开新对话 → 互传。分屏失败会自动退回全屏模式。
 
 跑完后脚本会回到两个 App 各抽一次事实，更新 `memory/` 并刷新共享层。
 
@@ -122,8 +135,9 @@ memory/
 4. **粘贴** —— 点输入框，`keyevent 279` 系统级粘贴
 5. **发送** —— 按 `content-desc` 找到发送按钮点下去
 
-所有定位都走 `content-desc` / `text` / `class`，**不写死坐标** ——
-竖屏、横屏、分屏下 bounds 全变，但 desc 和 text 不变。
+所有定位都走 `content-desc` / `text` / `class`，**不写死坐标**。
+滑动坐标也不是固定像素，而是从当前 App 的窗口矩形按比例推算，
+所以换分辨率、换分屏比例都不用改代码。
 
 两条主线在实现上花了最多功夫：
 
@@ -156,6 +170,13 @@ memory/
 - **只在 Android 16 + 两个 App 的中文版上实测过**。App 改版后
   `content-desc` 可能变，需要更新 `duel.py` 里 `AppSpec` 的配置。
 - **必须真机 + USB**。没测过模拟器和无线调试。
+- **只用竖屏分屏**。横屏在这台机器上反复出问题（设了 settings 也不生效，
+  锁屏强制竖屏、分屏后又被系统改回去），所以固定竖屏上下分屏。
+  坐标全是相对窗口算的，竖屏同样能用。
+- **分屏下 `uiautomator dump` 只导出焦点窗口**。脚本每次操作前会先
+  切焦点再抓树，抓不到会重试一次。
+- **对第二个 App 补调 `moveToSideStage` 会锁屏**。所以只移动第一个 App，
+  另一个靠系统自动填入。详见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#分屏)。
 - **灌种子文本时会切输入法再切回**。`duel.py` 里 `SOGOU_IME` 写的是 vivo 版搜狗的包名。
   你的手机不是这个输入法时，切回会失败，手机停留在 ADBKeyboard 上，
   手动切回去即可，不影响对话流程（后续轮次走系统粘贴，不切输入法）。

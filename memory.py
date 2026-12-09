@@ -123,7 +123,7 @@ def open_history(spec: AppSpec, title: str, max_scroll: int = 8) -> bool:
     # 侧边栏可能已经开着（desc 会变成"关闭侧边栏"），两种状态都试
     opened = False
     for _attempt in range(2):
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         target = None
         for n in iter_pkg(root, spec.pkg):
             if (n.get("text") or "") == title:
@@ -148,9 +148,14 @@ def open_history(spec: AppSpec, title: str, max_scroll: int = 8) -> bool:
 
     # 列表里没有 -> 滚动侧边栏继续找
     for i in range(1, max_scroll + 1):
-        duel.shell("input swipe 630 1600 630 700 250")
+        # 侧边栏滑动：坐标相对当前 App 窗口算，不写死像素。
+        # 起点避开底部「新建」按钮，终点靠近窗口顶部。
+        rect = duel.window_rect(root, spec)
+        cx = (rect[0] + rect[2]) // 2
+        y_from, y_to = duel.win_point(rect, 0.5, 0.72)[1], duel.win_point(rect, 0.5, 0.25)[1]
+        duel.shell(f"input swipe {cx} {y_from} {cx} {y_to} 250")
         time.sleep(1.0)
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         for n in iter_pkg(root, spec.pkg):
             if (n.get("text") or "") == title:
                 x, y = duel.center(n)
@@ -192,7 +197,7 @@ def wait_new_answer(
     stable = 0
 
     while time.time() - t0 < timeout:
-        cur = read_answer(dump_tree(), spec, exclude_exact=exclude_exact)
+        cur = read_answer(dump_tree(spec=spec), spec, exclude_exact=exclude_exact)
 
         if not started:
             if cur and cur != baseline:
@@ -218,7 +223,7 @@ def wait_new_answer(
 
 def _ask(spec: AppSpec, prompt: str) -> str:
     """在当前会话里发一条提示词，等回答，返回回答文本。"""
-    baseline = read_answer(dump_tree(), spec)
+    baseline = read_answer(dump_tree(spec=spec), spec)
     if not duel.seed_to(spec, prompt):
         print("  [ask] FAIL: 提示词灌入失败")
         return ""

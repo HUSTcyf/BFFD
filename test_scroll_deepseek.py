@@ -65,8 +65,14 @@ def main() -> None:
         sys.exit(1)
 
     print("\n--- 生成完，先滑回顶部 ---", flush=True)
+    # 往回滑的坐标同样相对当前窗口算，不写死像素
+    root = dump_tree(spec=DEEPSEEK)
+    rect = duel.window_rect(root, DEEPSEEK)
+    cx = (rect[0] + rect[2]) // 2
+    y_from = duel.win_point(rect, 0.5, 0.30)[1]
+    y_to = duel.win_point(rect, 0.5, 0.85)[1]
     for i in range(1, 7):
-        shell("input swipe 630 500 630 1100 150")
+        shell(f"input swipe {cx} {y_from} {cx} {y_to} 150")
         time.sleep(0.7)
     state("滑回顶部")
 

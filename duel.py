@@ -81,7 +81,288 @@ def tap(x: int, y: int) -> None:
     shell(f"input tap {x} {y}")
 
 
-def dump_tree(timeout: int = 120, retries: int = 2) -> ET.Element:
+# --------------------------------------------------------------------------
+# 屏幕 / 窗口管理
+#
+# 设计原则：**全项目不写死任何像素坐标**。
+# 所有点击和滑动都从「当前 App 的窗口矩形」按比例推算，窗口矩形本身
+# 从无障碍树里该包可见节点的 bounds 取。所以换分辨率、换横竖屏、
+# 换分屏比例都不用改代码。
+# --------------------------------------------------------------------------
+
+# 分屏模式下 uiautomator dump 只导出**当前焦点窗口**（实测 2026-12-10：
+# 左右分屏时树里只有聚焦的那个 App）。所以抓树前要确保目标 App 已聚焦。
+SPLIT_MODE = False
+
+
+def display_size() -> tuple[int, int]:
+    """整屏尺寸 (w, h)，已按当前旋转方向摆正。
+
+    wm size 报的是物理分辨率，不随旋转变，所以要拿当前旋转换算。
+    旋转从 dumpsys 里现查，不依赖缓存 —— 缓存只在抓树时更新，
+    用它会在"刚转完屏还没抓树"时算错。
+    """
+    out = shell("wm size")
+    m = re.search(r"(\d+)x(\d+)", out)
+    if not m:
+        return (1260, 2800)
+    w, h = int(m.group(1)), int(m.group(2))
+    return (h, w) if _is_landscape() else (w, h)
+
+
+def _is_landscape() -> bool:
+    """当前是否横屏。ROTATION_90 / ROTATION_270 都是横屏。"""
+    out = shell("dumpsys activity activities | grep -m1 mGlobalConfig")
+    return "ROTATION_90" in out or "ROTATION_270" in out
+
+
+def window_rect(root: ET.Element, spec: AppSpec) -> tuple[int, int, int, int]:
+    """当前 App 窗口在屏幕上的矩形 (x1, y1, x2, y2)。
+
+    从树里该包**可见**节点的 bounds 取并集。分屏/横屏/自由窗口下，
+    App 只占屏幕一部分，这个矩形就是它真正的活动范围。
+    """
+    xs: list[int] = []
+    ys: list[int] = []
+    for n in iter_pkg(root, spec.pkg):
+        x1, y1, x2, y2 = bounds_of(n)
+        if (x1, y1, x2, y2) == (0, 0, 0, 0):
+            continue
+        xs += [x1, x2]
+        ys += [y1, y2]
+    if not xs:
+        w, h = display_size()
+        return (0, 0, w, h)
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def win_point(rect: tuple[int, int, int, int], fx: float, fy: float) -> tuple[int, int]:
+    """窗口内相对坐标 (0~1) -> 屏幕绝对坐标。"""
+    x1, y1, x2, y2 = rect
+    return (
+        int(x1 + (x2 - x1) * fx),
+        int(y1 + (y2 - y1) * fy),
+    )
+
+
+def _is_locked() -> bool:
+    """当前是否停在锁屏。"""
+    out = shell("dumpsys window | grep mDreamingLockscreen")
+    return "=true" in out
+
+
+def wake_and_unlock() -> bool:
+    """唤醒屏幕并解锁。返回是否已解锁。
+
+    实测 2026-12-10：这台机器是**带 PIN 的锁屏**，`wm dismiss-keyguard`
+    和 `keyevent 82` 都解不开，屏幕会一直是黑的 —— 表现为后续所有
+    "找不到按钮"的诡异失败（树里只有 systemui，截图是黑帧）。
+
+    PIN 不写进代码。要自动解锁就设环境变量 PHONE_PIN；没设时停在
+    这里提示手动解锁，不硬闯。
+    """
+    shell("input keyevent 224")  # KEYCODE_WAKEUP
+    time.sleep(0.8)
+    # 测试期间别熄屏（USB 连接时保持常亮）
+    shell("svc power stayon true")
+    shell("wm dismiss-keyguard")  # 无密码锁屏这样就够了
+    time.sleep(1.0)
+
+    if not _is_locked():
+        return True
+
+    pin = os.environ.get("PHONE_PIN")
+    if not pin:
+        print("  [lock] 手机停在锁屏（需要 PIN）。")
+        print("  [lock] 请手动解锁后重跑，或设环境变量 PHONE_PIN 自动解锁。")
+        return False
+
+    shell(f"input text {pin}")
+    time.sleep(0.8)
+    shell("input keyevent 66")  # KEYCODE_ENTER
+    time.sleep(2.0)
+
+    if _is_locked():
+        print("  [lock] PIN 错误或解锁失败，请手动解锁后重跑")
+        return False
+    return True
+
+
+def set_landscape(on: bool = True) -> None:
+    """锁定横屏（关掉自动旋转）或恢复竖屏。
+
+    accelerometer_rotation=0 关自动旋转，user_rotation 指定方向
+    （0=竖 1=横 2=倒竖 3=倒横）。
+    """
+    shell("settings put system accelerometer_rotation 0")
+    shell(f"settings put system user_rotation {1 if on else 0}")
+    time.sleep(2.0)
+
+
+def task_id_of(pkg: str) -> int | None:
+    """查包名对应的**当前可见** taskId。
+
+    行格式（实测）：
+        * Recent #0: Task{4eae26b #1884 type=standard A=10404:com.openai.chatgpt ... displayId=0 mode=fullscreen sz=1}
+
+    必须过滤 displayId=0：跑过的分屏会留下 `displayId=-1 sz=0` 的僵尸任务，
+    它们排在列表前面。早期版本取第一个匹配，结果拿到僵尸任务去
+    moveToSideStage，直接把屏幕锁上（实测 2026-12-10）。
+    """
+    out = shell("dumpsys activity recents")
+    best: int | None = None
+    for line in out.splitlines():
+        if "Task{" not in line or f":{pkg} " not in line:
+            continue
+        if "displayId=0" not in line:
+            continue
+        m = re.search(r"Task\{[^#]*#(\d+)", line)
+        if not m:
+            continue
+        tid = int(m.group(1))
+        if best is None or tid > best:
+            best = tid
+    return best
+
+
+def exit_all_split() -> None:
+    """退出所有现存的分屏，清掉僵尸任务。
+
+    不清的话，下一次 moveToSideStage 可能作用在僵尸任务上（实测会锁屏）。
+    """
+    out = shell("dumpsys activity recents")
+    tids: list[int] = []
+    for line in out.splitlines():
+        if "Task{" in line and "multi-window" in line and "displayId=0" in line:
+            m = re.search(r"Task\{[^#]*#(\d+)", line)
+            if m:
+                tids.append(int(m.group(1)))
+    for tid in tids:
+        shell(
+            "dumpsys activity service SystemUIService WMShell "
+            f"splitscreen exitSplitScreen {tid}"
+        )
+        time.sleep(1.5)
+    if tids:
+        print(f"  [split] 清掉 {len(tids)} 个残留分屏任务")
+
+
+def ensure_landscape(max_tries: int = 3) -> bool:
+    """锁定横屏并**验证**真的转过去了。
+
+    实测 2026-12-10：设完 settings 后旋转可能没生效（设备锁屏时设置会被
+    回退，accelerometer_rotation 悄悄变回 1）。不验证就会出现"在竖屏下分屏"
+    这种隐蔽错误，所以这里轮询确认，必要时重设。
+    """
+    for i in range(max_tries):
+        shell("settings put system accelerometer_rotation 0")
+        shell("settings put system user_rotation 1")
+        time.sleep(2.5)
+        if _is_landscape():
+            return True
+        # 打印现场，方便定位为什么转不过去
+        acc = shell("settings get system accelerometer_rotation").strip()
+        rot = shell("settings get system user_rotation").strip()
+        focus = shell("dumpsys window | grep -m1 mCurrentFocus").strip()
+        print(
+            f"  [split] 第 {i + 1} 次设横屏未生效："
+            f"accel={acc} rot={rot} 锁屏={_is_locked()} focus={focus[:70]}"
+        )
+    return False
+
+
+def enter_split_screen(a: AppSpec, b: AppSpec) -> bool:
+    """竖屏 + 上下分屏：a 在上，b 在下。
+
+    用 WMShell 的 splitscreen 命令：
+        dumpsys activity service SystemUIService WMShell splitscreen moveToSideStage <taskId> <位置>
+    位置 0 = 上/左，1 = 下/右。本项目固定用竖屏，所以是上下分屏。
+
+    ⚠️ **只对第一个 App 调用一次**（实测 2026-12-10）：
+      - 调一次之后，另一个最近任务会**自动**填进另一侧，两个任务都变成
+        multi-window，屏幕也不会锁。
+      - 对第二个 App 再调一次 `moveToSideStage` 会**把屏幕锁上**，
+        之后树里只剩 systemui、截图是黑帧，表现为"所有按钮都找不到"
+        这种毫无线索的失败。逐步诊断确认就是这一步触发的。
+
+    前置条件（缺一不可，都是实测踩出来的）：
+      1. **先清掉残留分屏** —— 僵尸任务会让 moveToSideStage 锁屏。
+      2. 两个 App 都在最近任务里，且取到的是 displayId=0 的活任务。
+    """
+    global SPLIT_MODE
+
+    if not shell("cmd activity supports-split-screen-multi-window").strip().startswith("true"):
+        print("  [split] 设备不支持分屏，退回全屏模式")
+        return False
+
+    exit_all_split()
+
+    # 只用竖屏分屏（2026-12-10 用户决定）。
+    # 横屏在这台机器上反复出问题：设了 settings 也不生效（锁屏强制竖屏、
+    # 分屏后又被系统改回去），而所有坐标都是相对窗口算的，竖屏上下分屏
+    # 同样能用。ensure_landscape() 保留，需要时可在别处调用。
+    shell("settings put system accelerometer_rotation 0")
+    shell("settings put system user_rotation 0")
+    time.sleep(1.5)
+
+    # b 先启动、a 后启动 —— a 是最近任务，移动它时 b 才有资格自动填另一侧
+    for spec in (b, a):
+        launch(spec.pkg)
+        if task_id_of(spec.pkg) is None:
+            print(f"  [split] FAIL: {spec.name} 不在最近任务里")
+            return False
+
+    tid = task_id_of(a.pkg)
+    if tid is None:
+        print(f"  [split] FAIL: 拿不到 {a.name} 的 taskId")
+        return False
+    shell(
+        "dumpsys activity service SystemUIService WMShell "
+        f"splitscreen moveToSideStage {tid} 0"
+    )
+    time.sleep(3.0)
+    print(f"  [split] {a.name} -> 上半屏（task {tid}）")
+
+    if _is_locked():
+        print("  [split] FAIL: 分屏后屏幕被锁上了")
+        return False
+
+    # 确认 b 真的自动进了另一侧
+    if not _in_split(b.pkg):
+        print(f"  [split] WARN: {b.name} 没进分屏。不再补调 moveToSideStage（会锁屏）")
+        return False
+    print(f"  [split] {b.name} -> 下半屏（自动填入）")
+
+    SPLIT_MODE = True
+    return True
+
+
+def _in_split(pkg: str) -> bool:
+    """该包是否有任务处于 multi-window 模式。"""
+    out = shell("dumpsys activity recents")
+    for line in out.splitlines():
+        if "Task{" in line and f":{pkg} " in line and "multi-window" in line:
+            return True
+    return False
+
+
+def exit_split_screen() -> None:
+    """退出分屏并恢复竖屏。"""
+    global SPLIT_MODE
+    for pkg in (DEEPSEEK.pkg, CHATGPT.pkg):
+        tid = task_id_of(pkg)
+        if tid is not None:
+            shell(
+                "dumpsys activity service SystemUIService WMShell "
+                f"splitscreen exitSplitScreen {tid}"
+            )
+            time.sleep(1.5)
+            break
+    SPLIT_MODE = False
+    set_landscape(False)
+
+
+def dump_tree(timeout: int = 120, retries: int = 2, spec: AppSpec | None = None) -> ET.Element:
     """拉当前屏幕的无障碍树。
 
     用 exec-out cat 而不是 pull：adb pull 不支持写 stdout。
@@ -94,21 +375,42 @@ def dump_tree(timeout: int = 120, retries: int = 2) -> ET.Element:
 
     失败时返回空树（只有一个虚拟根），让调用方判成"什么都没找到"，
     而不是抛异常把整个流程打断。
+
+    spec 传入时（分屏模式）会先确认树里有这个包的节点；没有就说明
+    当前焦点在另一个 App 上，切过去重抓。**分屏下不传 spec 会拿到
+    错误的树**，调用方拿不到任何节点却不知道原因。
     """
+    global _last_rotation
+
+    def _grab() -> ET.Element:
+        global _last_rotation
+        shell("uiautomator dump /sdcard/_duel.xml", timeout=timeout)
+        r = subprocess.run(
+            [ADB, "exec-out", "cat", "/sdcard/_duel.xml"],
+            capture_output=True,
+            timeout=timeout,
+            env=ADB_ENV,
+        )
+        data = r.stdout.decode("utf-8", "replace")
+        if not data.strip():
+            raise ValueError("空树")
+        root = ET.fromstring(data)
+        try:
+            _last_rotation = int(root.get("rotation") or 0)
+        except ValueError:
+            _last_rotation = 0
+        return root
+
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            shell("uiautomator dump /sdcard/_duel.xml", timeout=timeout)
-            r = subprocess.run(
-                [ADB, "exec-out", "cat", "/sdcard/_duel.xml"],
-                capture_output=True,
-                timeout=timeout,
-                env=ADB_ENV,
-            )
-            data = r.stdout.decode("utf-8", "replace")
-            if data.strip():
-                return ET.fromstring(data)
-            last_err = ValueError("空树")
+            root = _grab()
+            if spec is not None and SPLIT_MODE:
+                if not any(True for _ in iter_pkg(root, spec.pkg)):
+                    print(f"  [focus] 树里没有 {spec.name}（分屏只导出焦点窗口），切过去重抓")
+                    launch(spec.pkg)
+                    root = _grab()
+            return root
         except (subprocess.TimeoutExpired, ET.ParseError, ValueError) as e:
             last_err = e
         print(f"  [dump] WARN: 第 {attempt + 1} 次抓树失败（{type(last_err).__name__}），重试")
@@ -330,9 +632,11 @@ def read_answer(
         return ""
 
     # 用户消息：x1 偏右。折行长消息会误判，靠 _is_injected 兜住。
-    # 屏幕宽度取可见节点的最大 x2，比硬编码稳（横屏/分屏下自动适配）。
-    scr_w = max((bounds_of(n)[2] for n in iter_pkg(root, spec.pkg)), default=1260)
-    thresh = scr_w * 0.35
+    # 阈值必须相对**当前 App 窗口**算，不能用整屏宽度 ——
+    # 分屏/横屏下窗口只占屏幕一部分（实测竖屏分屏下半屏 y 从 438 起），
+    # 拿整屏宽度算会把 AI 回答的 x1 也判成"偏右"，整条回答被当用户消息丢掉。
+    wx1, _, wx2, _ = window_rect(root, spec)
+    thresh = wx1 + (wx2 - wx1) * 0.35
 
     for y1, x1, _x2, t in cands:
         if _is_injected(t) or x1 > thresh:
@@ -555,21 +859,42 @@ def _find_bottom_btn(root: ET.Element, spec: AppSpec) -> ET.Element | None:
 
 
 # 滑动的安全区（实测 2026-12-09 血泪）：
-#   软键盘弹起时输入框在 y=1497，未弹起时在 y=2443。
-#   旧实现起点 y=1400 / 1600 离输入框太近，滑动会聚焦输入框、
-#   弹出软键盘，并往框里乱打字（实测打出「6.2 即时」），
-#   严重时把 app 挤回首页。
-#   所以起点压到 y=1100、终点 y=400，全程远离输入框。
-SWIPE_FROM = (630, 1100)
-SWIPE_TO = (630, 400)
+#   滑动起点离输入框太近会聚焦输入框、弹出软键盘，并往框里乱打字
+#   （实测打出「6.2 即时」），严重时把 app 挤回首页。
+#
+# 2026-12-10 改成**窗口相对**：起点和终点都按当前 App 窗口的比例算，
+# 起点再按输入框的实际顶边收紧。这样竖屏全屏、横屏、分屏都用同一套代码，
+# 换分辨率也不用改。
 SWIPE_MS = 150
+# 起点上限：窗口高度的 62% 处。输入框更靠上时以输入框为准（见 _swipe_down）。
+SWIPE_FROM_FY = 0.62
+# 终点：窗口高度的 12% 处。
+SWIPE_TO_FY = 0.12
+# 起点离输入框顶边至少留这么多个像素（按窗口高度的比例算）。
+# 0.05 实测太近，滑动仍会误触输入框；0.12 留出安全余量。
+SWIPE_INPUT_MARGIN_FY = 0.12
 
 
-def _swipe_down() -> None:
-    """往上滑（内容下移 = 往会话末尾看）。只走安全区。"""
-    shell(
-        f"input swipe {SWIPE_FROM[0]} {SWIPE_FROM[1]} {SWIPE_TO[0]} {SWIPE_TO[1]} {SWIPE_MS}"
-    )
+def _swipe_down(spec: AppSpec, root: ET.Element) -> None:
+    """往上滑（内容下移 = 往会话末尾看）。只走当前窗口的安全区。"""
+    rect = window_rect(root, spec)
+    x1, y1, x2, y2 = rect
+    h = y2 - y1
+
+    cx = (x1 + x2) // 2
+    y_from = y1 + int(h * SWIPE_FROM_FY)
+    y_to = y1 + int(h * SWIPE_TO_FY)
+
+    # 输入框比默认起点更靠上时，把起点压到输入框上方 —— 否则会误触
+    box = _find_input(root, spec)
+    if box is not None:
+        _, by1, _, _ = bounds_of(box)
+        y_from = min(y_from, by1 - int(h * SWIPE_INPUT_MARGIN_FY))
+
+    # 窗口太矮时保证滑动至少有 25% 高度，否则等于没滑
+    y_from = max(y_from, y_to + int(h * 0.25))
+
+    shell(f"input swipe {cx} {y_from} {cx} {y_to} {SWIPE_MS}")
 
 
 def _dismiss_keyboard() -> None:
@@ -625,12 +950,12 @@ def ensure_copy_visible(
        滑完屏幕内容完全没动，说明已经撞到底。此时按钮还是找不到，
        属于定位失败，停下来报给上层，不要死滚。
 
-    滑动起点远离输入框（见 SWIPE_FROM），每轮开头收一次软键盘。
+    滑动坐标全部相对当前 App 窗口算（见 _swipe_down），每轮开头收一次软键盘。
     """
     def _visible(root: ET.Element) -> bool:
         return find_last_copy_button(root, spec, exclude_exact) is not None
 
-    root = dump_tree()
+    root = dump_tree(spec=spec)
     if _visible(root):
         print("  [scroll] 最新回答的按钮已可见，无需滚动")
         return True
@@ -639,11 +964,15 @@ def ensure_copy_visible(
 
     for r in range(1, max_rounds + 1):
         _dismiss_keyboard()
+        # 收键盘会改变布局（输入框上移、可视区变大），必须重抓树再算
+        # 滑动坐标。早期版本用收键盘之前的旧树算，起点落在输入框/软键盘上，
+        # 滑动触发点击往框里乱打字（实测打出「6.2 即时」并把 app 挤回首页）。
+        root = dump_tree(spec=spec)
         for _ in range(swipes_per_round):
-            _swipe_down()
+            _swipe_down(spec, root)
             time.sleep(settle)
 
-        root = dump_tree()
+        root = dump_tree(spec=spec)
 
         # 判据 1：按钮出现 -> 成功
         if _visible(root):
@@ -693,7 +1022,7 @@ def wait_done(
     scrolled = False
 
     while time.time() - t0 < timeout:
-        root = dump_tree()
+        root = dump_tree(spec=spec)
 
         # 按钮已经在屏幕里 -> 直接判停，不滑
         if spec.done_mode == "button" and is_done(root, spec, exclude_exact):
@@ -704,7 +1033,7 @@ def wait_done(
             scrolled = True
             if ensure_copy_visible(spec, exclude_exact):
                 return True
-            root = dump_tree()
+            root = dump_tree(spec=spec)
 
         cur = len(read_answer(root, spec, exclude_exact=exclude_exact))
         if cur > 0 and cur == last_len:
@@ -753,7 +1082,7 @@ def new_chat(spec: AppSpec) -> bool:
     """
     print(f"  [new] {spec.name} 新建对话")
     for key, mode in spec.new_chat_steps:
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         node = find_node(root, spec.pkg, key, mode)
         if node is None:
             print(f"  [new] FAIL: 找不到 {key!r} ({mode})")
@@ -781,7 +1110,7 @@ def copy_answer(spec: AppSpec, exclude_exact: str = "") -> bool:
         print(f"  [copy] FAIL: 找不到 {spec.name} 最新回答的「{spec.done_desc}」")
         return False
 
-    root = dump_tree()
+    root = dump_tree(spec=spec)
     btn = find_last_copy_button(root, spec, exclude_exact)
     if btn is None:
         print("  [copy] FAIL: 按钮在确认后消失了")
@@ -828,7 +1157,7 @@ def paste_to(spec: AppSpec) -> bool:
 
     不滚动：粘贴发生在新会话里，输入框本来就在屏幕底部。
     """
-    root = dump_tree()
+    root = dump_tree(spec=spec)
     box = _find_input(root, spec)
     if box is None:
         print(f"  [paste] FAIL: 找不到 {spec.name} 的输入框")
@@ -856,7 +1185,7 @@ def seed_to(spec: AppSpec, text: str) -> bool:
     time.sleep(0.8)
     try:
         # 不滚动：种子总是发在新会话里，界面本来就是空的
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         box = _find_input(root, spec)
         if box is None:
             print(f"  [seed] FAIL: 找不到 {spec.name} 的输入框")
@@ -881,7 +1210,7 @@ def send(spec: AppSpec) -> bool:
     不滚动：send 总是紧跟在 seed_to / paste_to 之后，
     那时输入框和发送按钮都在屏幕底部。
     """
-    root = dump_tree()
+    root = dump_tree(spec=spec)
     btn = find_by_desc_re(root, spec.pkg, spec.send_desc_re)
     if btn is None:
         print(f"  [send] FAIL: 找不到发送按钮 (re={spec.send_desc_re})")
@@ -904,7 +1233,7 @@ def verify_in_chat(spec: AppSpec) -> bool:
 
     所以判据改用结构特征：有输入框（占位符 desc）或有复制按钮。
     """
-    root = dump_tree()
+    root = dump_tree(spec=spec)
     if find_by_desc(root, spec.pkg, spec.input_hint) is not None:
         return True
     if find_edittext(root, spec.pkg) is not None:
@@ -963,7 +1292,7 @@ def send_to(spec: AppSpec, text: str) -> bool:
         #    不能只用 find_edittext：DeepSeek 未聚焦时输入框是个占位符
         #    TextView（text=「发消息或按住说话」），既不是 EditText 也没有 desc。
         #    2026-12-09 实测 send_to 因此直接失败。
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         box = _find_input(root, spec)
         if box is None:
             print(f"  [send] FAIL: 找不到 {spec.name} 的输入框")
@@ -979,7 +1308,7 @@ def send_to(spec: AppSpec, text: str) -> bool:
         time.sleep(1.5)
 
         # 4. 找发送按钮（有字才出现）
-        root = dump_tree()
+        root = dump_tree(spec=spec)
         btn = find_by_desc_re(root, spec.pkg, spec.send_desc_re)
         if btn is None:
             print(f"  [send] FAIL: 找不到 {spec.name} 的发送按钮（文本没灌进去？）")
@@ -1005,9 +1334,22 @@ def run(
     other: AppSpec,
     max_rounds: int = 5,
     use_memory: bool = True,
+    use_split: bool = True,
 ) -> None:
     print(f"主题: {topic}")
     print(f"发起方: {starter.name}  轮数上限: {max_rounds}  记忆: {use_memory}\n")
+
+    # 0. 唤醒解锁 + 竖屏分屏（失败就退回全屏模式，不影响主流程）
+    if not wake_and_unlock():
+        print("手机未解锁，退出")
+        return
+
+    if use_split:
+        if not enter_split_screen(starter, other):
+            print("  [split] 分屏失败，改用全屏模式继续")
+            set_landscape(False)
+        else:
+            print("  [split] 竖屏分屏就绪\n")
 
     # 1. 两个 app 都开新对话
     for spec in (starter, other):
@@ -1082,16 +1424,18 @@ def run(
 def main() -> None:
     if len(sys.argv) < 2:
         print(__doc__)
-        print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory]")
+        print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory] [no-split]")
         return
 
     topic = sys.argv[1]
     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 5
     who = sys.argv[3].lower() if len(sys.argv) > 3 else "deepseek"
-    use_mem = "no-memory" not in sys.argv[4:]
+    flags = sys.argv[4:]
+    use_mem = "no-memory" not in flags
+    use_split = "no-split" not in flags
     starter = DEEPSEEK if who == "deepseek" else CHATGPT
     other = CHATGPT if who == "deepseek" else DEEPSEEK
-    run(topic, starter, other, rounds, use_mem)
+    run(topic, starter, other, rounds, use_mem, use_split)
 
 
 if __name__ == "__main__":
