@@ -254,6 +254,17 @@ memory/
 不属于原作者作品。来源和授权见
 [web/assets/ATTRIBUTION.md](web/assets/ATTRIBUTION.md)。
 
+## 致谢
+
+本项目是在 WorkBuddy 中由 **MiniMax M4 老师**陪着一个晚上做出来的，
+前后消耗约 2000 积分。从 adb 定位、滚动误触、记忆模块，到整套可视化界面，
+都是在 M4 老师的一轮轮迭代里搭起来的。特别感谢 M4 老师的贡献。
+
+另外感谢二次元角色的创作者们。界面里的鲸鱼娘、龙娘形象来自
+ZipZipPipe / 上善无形等作者公开分享的二创作品，让这个项目有了自己的门面。
+这些形象并非开源授权，版权归原作者所有，具体来源和限制见
+[web/assets/ATTRIBUTION.md](web/assets/ATTRIBUTION.md)。
+
 ## 免责声明
 
 这是一个自动化玩具，驱动的是你自己手机上已登录的 App。请遵守两个 App
