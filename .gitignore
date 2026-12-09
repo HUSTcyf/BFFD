@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+
+# 调试期抓的树和截图，不参与运行
+_archive/
+
+# ADBKeyboard.apk 是灌中文必需的，保留在仓库里
+
+# 记忆是运行时产物：两个 AI 聊出来的真实事实，不进版本库。
+# 想看格式参考 memory.example/（结构完全一致，内容是占位示例）。
+# 首次运行 `python memory.py extract` 或跑一轮 duel.py 后自动生成。
+memory/
+
+# memory.example/ 是刻意提交的示例，不要忽略
+!memory.example/

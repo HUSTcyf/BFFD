@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "key": "deepseek",
+  "source_title": "示例历史会话",
+  "updated": "2026-12-10 00:11",
+  "facts": [
+    {
+      "category": "角色",
+      "keywords": [
+        "大肥鱼",
+        "大肥龙"
+      ],
+      "fact": "大肥鱼是 DeepSeek，大肥龙是 ChatGPT"
+    },
+    {
+      "category": "设定",
+      "keywords": [
+        "称呼",
+        "关系"
+      ],
+      "fact": "双方互称大肥鱼与大肥龙，是长期对话伙伴"
+    },
+    {
+      "category": "风格",
+      "keywords": [
+        "语气",
+        "简洁"
+      ],
+      "fact": "说话直接给结论，不铺排客套"
+    },
+    {
+      "category": "事件",
+      "keywords": [
+        "单元测试",
+        "准入"
+      ],
+      "fact": "曾讨论程序员要不要写单元测试"
+    }
+  ]
+}
