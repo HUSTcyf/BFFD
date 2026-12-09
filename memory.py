@@ -43,6 +43,8 @@ from pathlib import Path
 import duel
 from duel import AppSpec, dump_tree, find_by_desc, iter_pkg, node_text, read_answer
 
+import config as _config
+
 ROOT = Path(__file__).parent
 
 # --------------------------------------------------------------------------
@@ -68,14 +70,18 @@ HISTORY_DIR = MEMORY_DIR / "history"
 LEGACY_FILE = ROOT / "memory.json"
 
 SCHEMA_VERSION = 1
+# 下面这几个上限都从 config.json 读，改配置不用改代码。
+# 读不到就退回括号里的默认值 —— 配置坏了不能挡住记忆功能。
+_CFG = _config.load()
+
 # 每个 key 最多保留多少份历史快照。留 20 份足够回溯，又不会无限增长。
-HISTORY_KEEP = 20
+HISTORY_KEEP = int(_CFG.get("history_keep", 20))
 KEYS = ("deepseek", "chatgpt", "shared")
 
 # 注入时最多挑几条事实。条目数有界 -> 种子长度有界，跑多少轮都不膨胀。
-TOP_K = 6
+TOP_K = int(_CFG.get("top_k", 6))
 # 单条事实的长度上限。事实句本来就短，超了说明抽歪了。
-MAX_FACT_LEN = 60
+MAX_FACT_LEN = int(_CFG.get("max_fact_len", 60))
 
 # 抽取事实条目的提示词。借鉴 Mem0 的抽取式思路：
 # 记忆单元是"事实句"而不是"摘要段落"，每条独立、可单独检索。
@@ -541,7 +547,7 @@ def extract_from_history(spec: AppSpec, title: str) -> list[dict]:
 
 # 「只增不减」的类别：这些是身份/世界观层面的硬设定，丢了就找不回来。
 # 事件、风格仍然走替换（有损），因为它们会随对话推进而过时。
-KEEP_ALWAYS = ("角色", "设定")
+KEEP_ALWAYS = tuple(_CFG.get("keep_always") or ("角色", "设定"))
 
 
 def merge_facts(old: list[dict], new: list[dict]) -> list[dict]:
@@ -628,13 +634,68 @@ def refresh_shared() -> None:
         print(f"  [mem] 共享记忆 {len(shared)} 条（只含角色/设定/风格）")
 
 
+def reset_memory() -> dict[str, int]:
+    """把三份记忆清空（先存快照再删），返回每个 key 清掉了多少条。
+
+    为什么先快照：初始化是**破坏性**操作，跑完才发现 App 抽不出事实
+    就只能靠 history 回滚。快照在 history/ 里，reset 不会动它。
+    """
+    cleared: dict[str, int] = {}
+    for key in KEYS:
+        path = _key_path(key)
+        data = _read(path)
+        n = len((data or {}).get("facts") or [])
+        cleared[key] = n
+        if path.exists():
+            _snapshot(path, key)
+            path.unlink()
+            print(f"  [mem] 已清空 {path.relative_to(MEMORY_DIR)}（{n} 条，快照已存）")
+    return cleared
+
+
+def init_from_histories(histories: dict | None = None) -> dict[str, int]:
+    """从指定的历史会话**从零**重建两份记忆。
+
+    和 update_after_run 的区别：
+      update 是在旧记忆基础上增量合并（角色/设定只增不减）
+      init    是先清空再抽取 —— 旧记忆一条不留，只保留历史会话里能抽到的
+
+    什么时候用 init：记忆被聊歪了（比如两个 AI 互相把对方的设定记成自己的），
+    增量合并永远修不回来，因为旧条目还躺在里面。
+
+    histories 形如 {"chatgpt": "会话标题", "deepseek": "会话标题"}，
+    不传就用 HISTORIES 默认那两段。
+    """
+    histories = histories or HISTORIES
+
+    print("\n=== 初始化记忆：先清空 ===")
+    cleared = reset_memory()
+
+    result: dict[str, int] = {}
+    for key, title in histories.items():
+        if key not in ("chatgpt", "deepseek"):
+            print(f"  [init] 跳过未知 key {key!r}")
+            continue
+        spec = duel.CHATGPT if key == "chatgpt" else duel.DEEPSEEK
+        facts = extract_from_history(spec, title)
+        if facts:
+            save_facts(key, title, facts)
+            result[key] = len(facts)
+        else:
+            print(f"  [init] WARN: {key} 没抽到事实，记忆保持为空")
+
+    refresh_shared()
+    print(f"\n=== 初始化完成：{cleared} -> {result} ===")
+    return result
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 HISTORIES = {
-    "chatgpt": ("com.openai.chatgpt", "Ciallo问候"),
-    "deepseek": ("com.deepseek.chat", "胖鱼是DeepSeek"),
+    "chatgpt": "Ciallo问候",
+    "deepseek": "胖鱼是DeepSeek",
 }
 
 
@@ -644,7 +705,9 @@ def main() -> None:
     if len(sys.argv) < 2:
         print(__doc__)
         print("用法:")
-        print("  python memory.py extract            # 从两段历史抽取事实条目")
+        print("  python memory.py init               # 清空并从两段历史从零重建记忆")
+        print("  python memory.py init <chatgpt标题> <deepseek标题>   # 指定历史会话标题")
+        print("  python memory.py extract            # 从两段历史抽取事实条目（不清空）")
         print("  python memory.py show               # 看当前记忆")
         print("  python memory.py path               # 看记忆文件存在哪")
         print("  python memory.py seed <主题>         # 预览注入新会话的种子文本")
@@ -653,8 +716,17 @@ def main() -> None:
 
     cmd = sys.argv[1]
 
-    if cmd == "extract":
-        for key, (_pkg, title) in HISTORIES.items():
+    if cmd == "init":
+        if not duel.wake_and_unlock():
+            print("手机未解锁，退出")
+            return
+        hists = dict(HISTORIES)
+        if len(sys.argv) >= 4:
+            hists = {"chatgpt": sys.argv[2], "deepseek": sys.argv[3]}
+        init_from_histories(hists)
+
+    elif cmd == "extract":
+        for key, title in HISTORIES.items():
             spec = duel.CHATGPT if key == "chatgpt" else duel.DEEPSEEK
             facts = extract_from_history(spec, title)
             if facts:

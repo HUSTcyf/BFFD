@@ -1,9 +1,10 @@
 # 第三方组件声明
 
-本仓库自身的代码（`duel.py`、`memory.py`、`probe.py`、`test_*.py` 及文档）
-以 **MIT 许可证**授权，见 [LICENSE](LICENSE)。
+本仓库自身的代码（`duel.py`、`memory.py`、`runs.py`、`config.py`、`server.py`、
+`probe.py`、`test_*.py`、`web/` 下的前端代码及文档）以 **MIT 许可证**授权，
+见 [LICENSE](LICENSE)。
 
-下面这个文件**不属于** MIT 授权范围，遵循它自己的许可证。
+下面这些内容**不属于** MIT 授权范围，遵循它们自己的许可证。
 
 ## ADBKeyboard.apk
 
@@ -25,3 +26,10 @@ README 里引导用户自行从上游下载：
 # 从上游 release 页下载后安装
 adb install keyboardservice-debug.apk
 ```
+
+## 角色立绘（web/assets/）
+
+界面用的鲸鱼娘、龙娘立绘是网上已有的二次元形象，**不是本项目原创**，
+作者为 ZipZipPipe / 上善无形，**禁止商用**。原图不进版本库，
+处理后的头像和立绘进版本库。完整来源与授权见
+[web/assets/ATTRIBUTION.md](web/assets/ATTRIBUTION.md)。

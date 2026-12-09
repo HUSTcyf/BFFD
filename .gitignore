@@ -13,3 +13,19 @@ memory/
 
 # memory.example/ 是刻意提交的示例，不要忽略
 !memory.example/
+
+# 运行时配置（每个人自己填主题和轮数）
+config.json
+
+# 运行记录：两个 AI 聊出来的真实内容，不进版本库
+runs/
+
+# 界面调试截图
+_shot_*.png
+
+# 立绘原图（从萌娘百科下的，版权归原作者，不进版本库）
+web/assets/whale.png
+web/assets/dragon.jpg
+
+# make_assets.py 生成但前端不用的缩略图
+web/assets/*_thumb.png

@@ -22,7 +22,9 @@
 | 装自动化框架（Appium / 无障碍服务 APK） | 要装东西、要配一堆环境 | 只用 adb，零安装 |
 | 让模型记住"摘要" | 越聊越长，几轮后撑爆上下文 | 存事实条目，按主题挑 top-k |
 
-**零第三方依赖** —— 只用 Python 标准库 + adb，不需要 `pip install` 任何东西。
+**运行时零第三方依赖** —— 主程序只用 Python 标准库 + adb，不需要 `pip install`。
+（`web/assets/make_assets.py` 是处理角色立绘的一次性工具，需要 Pillow；
+日常运行用不到。）
 
 ## 环境
 
@@ -64,6 +66,45 @@ export ADB=$HOME/platform-tools/adb      # macOS / Linux
 
 跑的过程中**别碰手机** —— 脚本要点击、滑动、切 App，手动操作会打乱它的定位。
 
+## 可视化界面
+
+```bash
+python server.py          # 默认 http://127.0.0.1:8765
+python server.py 9000     # 换端口
+```
+
+浏览器打开就能用。
+
+**对话页**：
+
+![对话界面](docs/screenshots/chat.png)
+
+鲸鱼娘左对齐、龙娘右对齐，交错显示，最新发言带高亮边框和「最新」角标。
+右上角 TOPIC 卡片显示当前主题、轮数进度、发起方、记忆状态和字数。
+左侧是历史对话列表，两侧是半透明角色立绘装饰。
+
+**设置页 · 记忆卡片**：
+
+![记忆卡片与配置界面](docs/screenshots/settings.png)
+
+两张记忆卡片按类别分布 + 逐条事实展示，下方是共享记忆。
+设置页会隐藏右上角 TOPIC 卡片，把首屏让给记忆。
+进入设置页时当前 topic 不显示。
+
+界面上能做的事：
+
+| 操作 | 说明 |
+|---|---|
+| 新建对话 | 填主题点「开始对话」，后台跑 `duel.py`，日志实时滚动 |
+| 看历史 | 左侧列表点任意一条，回看当时的全部发言 |
+| 改配置 | 最大轮数、发起方、top-k、只增不减的类别……改完立刻写进 `config.json` |
+| 看记忆 | 设置页的两张记忆卡片，按类别分布 + 逐条事实 |
+| 初始化记忆 | 设置页「初始化记忆」，清空后从指定历史会话从零重抽 |
+| 停止 | 日志条右上角，随时中断正在跑的那轮 |
+
+界面只监听 `127.0.0.1`，不对外网开放。静态文件白名单只允许 `web/` 下的内容；
+记忆 / 运行记录 / 配置通过本地 JSON 接口读写，外部访问不到源码和运行时数据。
+
 ## 用法
 
 ```
@@ -78,10 +119,13 @@ python duel.py <主题> [轮数] [发起方] [no-memory]
 | `no-memory` | 附加在末尾，关掉记忆注入和更新 |
 | `no-split` | 附加在末尾，不进分屏，两个 App 全屏轮流切换 |
 
+不传的参数从 `config.json` 读（界面上的设置就写在这里），命令行优先。
+
 跑起来会自动：唤醒解锁 → 竖屏上下分屏（DeepSeek 上、ChatGPT 下）→
 两个 App 各开新对话 → 互传。分屏失败会自动退回全屏模式。
 
 跑完后脚本会回到两个 App 各抽一次事实，更新 `memory/` 并刷新共享层。
+每轮发言同时落进 `runs/<时间戳>.json`，界面据此渲染对话。
 
 ### 记忆相关命令
 
@@ -89,8 +133,13 @@ python duel.py <主题> [轮数] [发起方] [no-memory]
 python memory.py path       # 看记忆文件在哪、各多少条
 python memory.py show       # 打印全部记忆
 python memory.py seed 主题   # 预览注入新会话的种子文本
-python memory.py extract    # 从两段历史会话抽取事实
+python memory.py extract    # 从两段历史抽取事实（不清空）
+python memory.py init       # 清空后从两段历史从零重建
 ```
+
+`init` 和 `extract` 的区别：`extract` 是在现有记忆上覆盖写入；
+`init` 先清空再抽 —— 记忆被聊歪时用 `init`，因为增量合并永远修不回
+已经躺在里面的错误条目。清空前会自动存快照到 `memory/history/`。
 
 ### 单独验证滚动定位
 
@@ -151,12 +200,20 @@ memory/
 ```
 .
 ├── duel.py                    主程序：adb 封装、App 适配、滚动定位、主循环
-├── memory.py                  记忆模块：抽取、存取、检索、种子构造、增量更新
+├── memory.py                  记忆模块：抽取、存取、检索、种子构造、初始化
+├── runs.py                    运行记录：每轮发言落盘，界面据此渲染
+├── config.py                  配置读写（界面上的设置写进 config.json）
+├── server.py                  界面服务：静态托管 web/ + JSON 接口
 ├── probe.py                   拉无障碍树的探测工具，调试用
 ├── test_scroll_quick.py       ChatGPT 滚动定位验证
 ├── test_scroll_deepseek.py    DeepSeek 滚动定位验证
+├── web/                       前端界面
+│   ├── index.html / style.css / app.js
+│   └── assets/                角色立绘与圆形头像、贴贴 logo（见 ATTRIBUTION.md）
 ├── memory.example/            记忆文件格式的占位示例
-├── docs/IMPLEMENTATION.md     实现要点与踩坑记录
+├── docs/
+│   ├── IMPLEMENTATION.md      实现要点与踩坑记录
+│   └── screenshots/           README 里的界面截图
 ├── ADBKeyboard.apk            灌中文用的输入法（第三方，GPL-2.0）
 ├── LICENSE                    MIT
 └── THIRD-PARTY-NOTICES.md     第三方组件的许可证声明
@@ -190,6 +247,12 @@ memory/
 仓库里的 `ADBKeyboard.apk` 是第三方组件，来自
 [senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard)，采用 **GPL-2.0**，
 不属于 MIT 授权范围。详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+界面里的两个角色立绘与圆形头像（鲸鱼娘、龙娘）**不是本项目原创**，是网上已有的
+二次元形象，作者是 ZipZipPipe / 上善无形，**禁止商用**。
+左上角的贴贴 logo 是本项目用图像生成模型参照这两个形象重绘的，
+不属于原作者作品。来源和授权见
+[web/assets/ATTRIBUTION.md](web/assets/ATTRIBUTION.md)。
 
 ## 免责声明
 

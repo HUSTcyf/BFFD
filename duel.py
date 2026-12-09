@@ -897,14 +897,42 @@ def _swipe_down(spec: AppSpec, root: ET.Element) -> None:
     shell(f"input swipe {cx} {y_from} {cx} {y_to} {SWIPE_MS}")
 
 
-def _dismiss_keyboard() -> None:
-    """收起软键盘。
+def _keyboard_shown() -> bool:
+    """软键盘当前是否弹起。
 
-    键盘弹起会压缩可视区、改变箭头坐标，滑动还可能误触输入框。
-    keyevent 111 = ESC，收起键盘但不返回上一级。
+    dumpsys input_method 的 mInputShown 是唯一可靠信号 —— 树里看不出来
+    （实测键盘弹起时树里没有任何 systemui/输入法节点）。
     """
-    shell("input keyevent 111")
-    time.sleep(0.4)
+    return "mInputShown=true" in shell("dumpsys input_method | grep mInputShown")
+
+
+def _dismiss_keyboard() -> bool:
+    """收起软键盘，返回是否真的收起来了。
+
+    键盘弹起会压缩可视区，滑动起点可能落在输入框或键盘上 ->
+    触发点击 -> 往输入框乱打字（实测打出「6.2 即时」）甚至把 App 挤回首页。
+
+    **实测 2026-12-10：这台机器上 `keyevent 111`（ESC）收不起键盘**，
+    mInputShown 一直是 true。旧代码发完 111 就当键盘收了，接着按"无键盘"
+    的布局算滑动坐标，于是又误触 —— 这就是"滑动还是误触"的根因。
+
+    改用 `keyevent 4`（BACK）实测有效。但 BACK 有副作用：键盘已经收起时
+    再按会返回上一级 / 退到首页。所以必须**先查状态，只在键盘真的弹起时按**，
+    按完再查一次确认。
+    """
+    if not _keyboard_shown():
+        return True
+
+    shell("input keyevent 4")  # BACK：键盘弹起时只收键盘，不返回上一级
+    time.sleep(0.6)
+
+    if not _keyboard_shown():
+        return True
+
+    # 极少数情况 BACK 没反应，再试一次；仍失败就如实告诉调用方
+    shell("input keyevent 4")
+    time.sleep(0.6)
+    return not _keyboard_shown()
 
 
 def _visible_fingerprint(root: ET.Element, spec: AppSpec) -> tuple:
@@ -963,7 +991,13 @@ def ensure_copy_visible(
     last_fp: tuple | None = None
 
     for r in range(1, max_rounds + 1):
-        _dismiss_keyboard()
+        # 收键盘必须确认成功。键盘没收起来就滑，起点会落在输入框或键盘上，
+        # 滑动触发点击 -> 往输入框乱打字（实测「6.2 即时」）甚至把 App 挤回首页。
+        # 宁可停下报失败，也不能带着键盘硬滑。
+        if not _dismiss_keyboard():
+            print("  [scroll] 软键盘收不起来，中止滚动（继续滑会误触输入框）")
+            return False
+
         # 收键盘会改变布局（输入框上移、可视区变大），必须重抓树再算
         # 滑动坐标。早期版本用收键盘之前的旧树算，起点落在输入框/软键盘上，
         # 滑动触发点击往框里乱打字（实测打出「6.2 即时」并把 app 挤回首页）。
@@ -1339,9 +1373,21 @@ def run(
     print(f"主题: {topic}")
     print(f"发起方: {starter.name}  轮数上限: {max_rounds}  记忆: {use_memory}\n")
 
+    # 录制给前端看。失败不影响对话 —— runs 内部吞掉所有异常。
+    import runs as _runs
+
+    rec = _runs.start(
+        topic,
+        "deepseek" if starter is DEEPSEEK else "chatgpt",
+        max_rounds,
+        use_memory,
+    )
+    _runs.add_message(rec, "user", topic, 0)
+
     # 0. 唤醒解锁 + 竖屏分屏（失败就退回全屏模式，不影响主流程）
     if not wake_and_unlock():
         print("手机未解锁，退出")
+        _runs.finish(rec, "failed")
         return
 
     if use_split:
@@ -1356,6 +1402,7 @@ def run(
         launch(spec.pkg)
         if not new_chat(spec):
             print("新建对话失败，退出")
+            _runs.finish(rec, "failed")
             return
 
     # 2. 种子：把主题（+记忆）发给发起方
@@ -1376,9 +1423,11 @@ def run(
     launch(starter.pkg)
     if not seed_to(starter, seed_text):
         print("种子灌入失败，退出")
+        _runs.finish(rec, "failed")
         return
     if not send(starter):
         print("种子发送失败，退出")
+        _runs.finish(rec, "failed")
         return
 
     a, b = starter, other
@@ -1395,16 +1444,30 @@ def run(
         print(f"  [wait] 等 {a.name} 生成完...")
         if not wait_done(a, exclude_exact=last_injected):
             print(f"  [wait] TIMEOUT: {a.name} 超时未完成，中止")
+            _runs.finish(rec, "failed")
             return
+
+        # 录一条发言。必须在 relay 之前读 —— relay 会切到另一个 App，
+        # 切走之后 a 的树就抓不到了。
+        # 读不到也不影响对话，只丢这一条的显示。
+        try:
+            ans = read_answer(dump_tree(spec=a), a, exclude_exact=last_injected)
+            _runs.add_message(
+                rec, "deepseek" if a is DEEPSEEK else "chatgpt", ans, r
+            )
+        except Exception as e:  # noqa: BLE001 - 录制绝不能挡住对话
+            print(f"  [run] WARN: 录制第 {r} 轮失败（{e}）")
 
         if not relay(a, b, exclude_exact=last_injected):
             print("  [relay] 失败，中止")
+            _runs.finish(rec, "failed")
             return
 
         a, b = b, a  # 交换角色
         last_injected = ""  # 后续轮次靠几何判据
 
     print(f"\n完成 {max_rounds} 轮，停止。")
+    _runs.finish(rec, "done")
 
     # 3. 增量更新记忆（借鉴 opencode 的增量压缩：不重摘，只补充）
     if use_memory:
@@ -1422,17 +1485,31 @@ def run(
 
 
 def main() -> None:
+    import config as _config
+
+    cfg = _config.load()
+
     if len(sys.argv) < 2:
         print(__doc__)
         print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory] [no-split]")
+        print("     （都不传就用 config.json 里的配置）")
         return
 
-    topic = sys.argv[1]
-    rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 5
-    who = sys.argv[3].lower() if len(sys.argv) > 3 else "deepseek"
+    # 命令行参数优先，没传的项退回 config.json。
+    topic = sys.argv[1] or cfg.get("topic") or ""
+    if not topic:
+        print("没有主题。传一个，或在 config.json 里填 topic。")
+        return
+
+    rounds = int(sys.argv[2]) if len(sys.argv) > 2 else int(cfg.get("max_rounds", 5))
+    who = (
+        sys.argv[3].lower()
+        if len(sys.argv) > 3
+        else str(cfg.get("starter", "deepseek")).lower()
+    )
     flags = sys.argv[4:]
-    use_mem = "no-memory" not in flags
-    use_split = "no-split" not in flags
+    use_mem = "no-memory" not in flags and bool(cfg.get("use_memory", True))
+    use_split = "no-split" not in flags and bool(cfg.get("use_split", True))
     starter = DEEPSEEK if who == "deepseek" else CHATGPT
     other = CHATGPT if who == "deepseek" else DEEPSEEK
     run(topic, starter, other, rounds, use_mem, use_split)

@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>大肥鱼与大肥龙 · BFFD</title>
+<link rel="icon" type="image/png" href="assets/logo.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="app" id="app">
+
+  <!-- ============ 左侧：历史 + 设置入口 ============ -->
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="assets/logo.png" alt="鲸鱼娘与龙娘" class="brand-logo">
+      <div class="brand-text">
+        <div class="brand-name">大肥鱼与大肥龙</div>
+        <div class="brand-sub">BFFD · 手机双 AI 对话</div>
+      </div>
+    </div>
+
+    <button class="new-btn" id="newBtn">
+      <svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg>
+      <span>新建对话</span>
+    </button>
+
+    <div class="side-section">
+      <div class="side-label">历史对话</div>
+      <div class="history" id="history"></div>
+    </div>
+
+    <div class="sidebar-foot">
+      <div class="device" id="device">
+        <span class="dot"></span>
+        <span class="device-text">检测设备中…</span>
+      </div>
+      <button class="nav-btn" id="navChat" data-view="chat">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.5-4.9A8 8 0 1 1 21 12z" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linejoin="round"/></svg>
+        <span>对话</span>
+      </button>
+      <button class="nav-btn" id="navSettings" data-view="settings">
+        <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z" stroke="currentColor" stroke-width="1.7" fill="none"/></svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ============ 右侧主区 ============ -->
+  <main class="main">
+
+    <!-- 顶部：右上角显眼位置放标题 / topic / 轮数 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="run-state" id="runState">
+          <span class="pulse"></span>
+          <span id="runStateText">空闲</span>
+        </div>
+        <div class="round-track" id="roundTrack"></div>
+      </div>
+
+      <div class="topic-card" id="topicCard">
+        <div class="topic-eyebrow">
+          <span class="topic-tag">TOPIC</span>
+          <span class="topic-meta" id="topicMeta">—</span>
+        </div>
+        <h1 class="topic-title" id="topicTitle">还没有对话</h1>
+        <div class="topic-stats">
+          <div class="stat">
+            <span class="stat-k">轮数</span>
+            <span class="stat-v" id="statRounds">0 / 0</span>
+          </div>
+          <div class="stat">
+            <span class="stat-k">发起方</span>
+            <span class="stat-v" id="statStarter">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-k">记忆</span>
+            <span class="stat-v" id="statMemory">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-k">字数</span>
+            <span class="stat-v" id="statChars">0</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 对话视图 -->
+    <section class="view view--chat" id="viewChat">
+      <div class="stage">
+        <img src="assets/whale_full.png" alt="" class="deco deco--whale" aria-hidden="true">
+        <img src="assets/dragon_full.png" alt="" class="deco deco--dragon" aria-hidden="true">
+
+        <div class="stream" id="stream"></div>
+      </div>
+
+      <!-- 底部：新建对话的输入条 -->
+      <div class="composer" id="composer">
+        <div class="composer-row">
+          <input type="text" id="topicInput" class="composer-input" placeholder="这一轮聊什么？比如：程序员要不要写单元测试" autocomplete="off">
+          <button class="btn btn--primary" id="startBtn">开始对话</button>
+        </div>
+        <div class="composer-hint">
+          <span>轮数 <b id="hintRounds">5</b></span>
+          <span class="sep">·</span>
+          <span>发起方 <b id="hintStarter">DeepSeek</b></span>
+          <span class="sep">·</span>
+          <span>记忆 <b id="hintMemory">开</b></span>
+          <span class="sep">·</span>
+          <span class="hint-warn">跑的时候别碰手机</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设置视图 -->
+    <section class="view view--settings" id="viewSettings" hidden>
+
+      <div class="settings-scroll">
+
+        <!-- 记忆卡片 -->
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2 class="block-title">记忆卡片</h2>
+              <p class="block-desc">每个 AI 各自的事实条目。注入时按主题相关性挑 top-k，长度不随历史累积。</p>
+            </div>
+            <div class="block-actions">
+              <button class="btn btn--ghost" id="refreshSharedBtn">重建共享层</button>
+              <button class="btn btn--danger" id="initMemBtn">初始化记忆</button>
+            </div>
+          </div>
+
+          <div class="mem-cards">
+            <article class="mem-card mem-card--whale" id="memDeepseek">
+              <div class="mem-card-head">
+                <img src="assets/whale_avatar.png" alt="" class="mem-avatar">
+                <div class="mem-id">
+                  <div class="mem-name">鲸鱼娘 · DeepSeek</div>
+                  <div class="mem-sub" data-role="sub">—</div>
+                </div>
+                <div class="mem-count" data-role="count">0</div>
+              </div>
+              <div class="mem-bars" data-role="bars"></div>
+              <div class="mem-facts" data-role="facts"></div>
+            </article>
+
+            <article class="mem-card mem-card--dragon" id="memChatgpt">
+              <div class="mem-card-head">
+                <img src="assets/dragon_avatar.png" alt="" class="mem-avatar">
+                <div class="mem-id">
+                  <div class="mem-name">龙娘 · ChatGPT</div>
+                  <div class="mem-sub" data-role="sub">—</div>
+                </div>
+                <div class="mem-count" data-role="count">0</div>
+              </div>
+              <div class="mem-bars" data-role="bars"></div>
+              <div class="mem-facts" data-role="facts"></div>
+            </article>
+          </div>
+
+          <div class="shared-card" id="memShared">
+            <div class="shared-head">
+              <div class="shared-title">
+                <span class="shared-icon">⇄</span>
+                <span>共享记忆</span>
+                <span class="shared-badge">派生层 · 可删重建</span>
+              </div>
+              <div class="shared-count"><b data-role="count">0</b> 条</div>
+            </div>
+            <div class="shared-facts" data-role="facts"></div>
+          </div>
+        </div>
+
+        <!-- 对话配置 -->
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2 class="block-title">对话配置</h2>
+              <p class="block-desc">决定这一轮怎么跑。改完立刻生效，下一轮就用新值。</p>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field field--wide">
+              <span class="field-label">默认主题</span>
+              <input type="text" id="cfgTopic" class="input" placeholder="留空则每次手动输入">
+              <span class="field-hint">命令行不传主题时用这个</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">最大轮数</span>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-step="-1">−</button>
+                <input type="number" id="cfgRounds" class="input input--num" min="1" max="50">
+                <button type="button" class="step-btn" data-step="1">+</button>
+              </div>
+              <span class="field-hint">一轮 = 一方回答 + 传给另一方</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">发起方</span>
+              <div class="seg" id="cfgStarter">
+                <button type="button" class="seg-btn" data-val="deepseek">鲸鱼娘</button>
+                <button type="button" class="seg-btn" data-val="chatgpt">龙娘</button>
+              </div>
+              <span class="field-hint">先开口的那个</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">等待超时</span>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-step="-30">−</button>
+                <input type="number" id="cfgTimeout" class="input input--num" min="30" max="900" step="30">
+                <button type="button" class="step-btn" data-step="30">+</button>
+              </div>
+              <span class="field-hint">秒。长文要调大</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">开关</span>
+              <div class="toggles">
+                <label class="toggle">
+                  <input type="checkbox" id="cfgMemory">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span class="toggle-text">注入记忆</span>
+                </label>
+                <label class="toggle">
+                  <input type="checkbox" id="cfgSplit">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span class="toggle-text">竖屏分屏</span>
+                </label>
+              </div>
+              <span class="field-hint">关掉分屏会全屏轮流切 App</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 记忆配置 -->
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2 class="block-title">记忆配置</h2>
+              <p class="block-desc">条目数有界，所以种子长度有界 —— 跑多少轮都不膨胀。</p>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">注入条数 top-k</span>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-step="-1">−</button>
+                <input type="number" id="cfgTopK" class="input input--num" min="1" max="20">
+                <button type="button" class="step-btn" data-step="1">+</button>
+              </div>
+              <span class="field-hint">每次挑几条事实进种子</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">单条长度上限</span>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-step="-10">−</button>
+                <input type="number" id="cfgFactLen" class="input input--num" min="20" max="200" step="10">
+                <button type="button" class="step-btn" data-step="10">+</button>
+              </div>
+              <span class="field-hint">字。超了说明抽歪了</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">历史快照保留</span>
+              <div class="stepper">
+                <button type="button" class="step-btn" data-step="-5">−</button>
+                <input type="number" id="cfgHistoryKeep" class="input input--num" min="1" max="100" step="5">
+                <button type="button" class="step-btn" data-step="5">+</button>
+              </div>
+              <span class="field-hint">份。覆盖前自动存快照</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">只增不减的类别</span>
+              <div class="chips" id="cfgKeepAlways"></div>
+              <span class="field-hint">这些类别合并时永不丢弃</span>
+            </label>
+
+            <label class="field field--wide">
+              <span class="field-label">初始化用的历史会话</span>
+              <div class="pair">
+                <div class="pair-item">
+                  <img src="assets/dragon_avatar.png" alt="" class="pair-avatar">
+                  <input type="text" id="cfgHistChatgpt" class="input" placeholder="ChatGPT 侧会话标题">
+                </div>
+                <div class="pair-item">
+                  <img src="assets/whale_avatar.png" alt="" class="pair-avatar">
+                  <input type="text" id="cfgHistDeepseek" class="input" placeholder="DeepSeek 侧会话标题">
+                </div>
+              </div>
+              <span class="field-hint">点「初始化记忆」时从这两段会话从零重抽</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 外观 -->
+        <div class="block">
+          <div class="block-head">
+            <div>
+              <h2 class="block-title">外观</h2>
+              <p class="block-desc">只影响界面，不影响对话。</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">立绘装饰浓度 <b class="field-val" id="valBg">55%</b></span>
+              <input type="range" id="cfgBg" class="range" min="0" max="100" step="5">
+              <span class="field-hint">两侧立绘的可见度</span>
+            </label>
+            <label class="field">
+              <span class="field-label">气泡宽度 <b class="field-val" id="valBubble">72%</b></span>
+              <input type="range" id="cfgBubble" class="range" min="40" max="92" step="2">
+              <span class="field-hint">气泡占对话区的比例</span>
+            </label>
+            <label class="field">
+              <span class="field-label">正文字号 <b class="field-val" id="valFont">15px</b></span>
+              <input type="range" id="cfgFont" class="range" min="13" max="20" step="1">
+              <span class="field-hint">气泡正文大小</span>
+            </label>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- 运行日志抽屉 -->
+    <div class="logbar" id="logbar" hidden>
+      <div class="logbar-head">
+        <span class="logbar-title" id="logTitle">运行日志</span>
+        <div class="logbar-actions">
+          <button class="btn btn--ghost btn--sm" id="toggleLogBtn">收起</button>
+          <button class="btn btn--danger btn--sm" id="stopBtn">停止</button>
+        </div>
+      </div>
+      <pre class="logbar-body" id="logBody"></pre>
+    </div>
+
+  </main>
+</div>
+
+<!-- 初始化记忆确认框 -->
+<div class="modal" id="confirmModal" hidden>
+  <div class="modal-card">
+    <div class="modal-icon">!</div>
+    <h3 class="modal-title">从零初始化记忆？</h3>
+    <p class="modal-text">
+      会先<b>清空</b>两个 AI 现有的全部记忆（旧版本自动存进 <code>memory/history/</code>，可以回滚），
+      然后打开下面两段历史会话重新抽取：
+    </p>
+    <div class="modal-hists">
+      <div class="modal-hist">
+        <img src="assets/dragon_avatar.png" alt="">
+        <span id="confirmHistChatgpt">—</span>
+      </div>
+      <div class="modal-hist">
+        <img src="assets/whale_avatar.png" alt="">
+        <span id="confirmHistDeepseek">—</span>
+      </div>
+    </div>
+    <p class="modal-note">过程中脚本会操作手机，别碰屏幕。大约需要 2~4 分钟。</p>
+    <div class="modal-actions">
+      <button class="btn btn--ghost" id="confirmCancel">取消</button>
+      <button class="btn btn--danger" id="confirmOk">确认初始化</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
