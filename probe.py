@@ -8,18 +8,11 @@
     python probe.py watch <pkg> [次数]        # 连续拉树，找变化的节点（用来抓"停止生成"按钮）
 """
 import re
-import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 
-ADB = r"D:\platform-tools\adb.exe"
-ENV = {"MSYS_NO_PATHCONV": "1"}
-
-
-def adb(*args: str, timeout: int = 30) -> str:
-    r = subprocess.run([ADB, *args], capture_output=True, text=True, timeout=timeout)
-    return r.stdout
+from duel import adb
 
 
 def dump(path: str = "/sdcard/_probe.xml") -> str:
@@ -28,10 +21,7 @@ def dump(path: str = "/sdcard/_probe.xml") -> str:
     用 exec-out cat 而不是 pull，因为 adb pull 不支持写到 stdout。
     """
     adb("shell", "uiautomator", "dump", path)
-    r = subprocess.run(
-        [ADB, "exec-out", "cat", path], capture_output=True, timeout=30
-    )
-    return r.stdout.decode("utf-8", "replace")
+    return adb("exec-out", "cat", path, timeout=30)
 
 
 def parse(xml_text: str) -> ET.Element:

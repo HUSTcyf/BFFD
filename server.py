@@ -9,7 +9,7 @@
     POST /api/config           改配置（写 config.json）
     POST /api/start            起一轮对话（后台跑 duel.py）
     POST /api/stop             停掉正在跑的那轮
-    POST /api/memory/init      初始化记忆（清空 + 从历史会话重抽）
+    POST /api/memory/init      从两段历史会话重抽，两边成功后覆盖
     POST /api/memory/refresh   只重建共享层
 
 为什么 /api/state 一次返回全量：前端就一个页面，配置 + 记忆 + 历史
@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -34,11 +35,12 @@ WEB_DIR = ROOT / "web"
 
 sys.path.insert(0, str(ROOT))
 import config  # noqa: E402
+import duel  # noqa: E402
 import memory  # noqa: E402
 import runs  # noqa: E402
 
 # 正在跑的那一轮。全局只有一个 —— 两个 duel 同时驱动一部手机会互相打架。
-_job: dict = {"proc": None, "log": [], "run_id": "", "started": 0.0}
+_job: dict = {"proc": None, "log": [], "run_id": "", "started": 0.0, "finished": 0.0}
 _job_lock = threading.Lock()
 
 # 上一次成功查到的设备状态。见 device_status() 的说明。
@@ -58,8 +60,6 @@ def device_status() -> dict:
     "未连接"会误导人，所以记住上一次成功的结果，失败时标 stale，
     前端显示"检测受限"而不是"没连上"。
     """
-    import duel
-
     global _last_device
     try:
         out = duel.adb("devices", timeout=10)
@@ -71,7 +71,10 @@ def device_status() -> dict:
         if online:
             _last_device = {"connected": True, "serial": online[0], "stale": False}
             return _last_device
-        err = "adb devices 没有在线设备"
+        if "List of devices attached" in out:
+            _last_device = {"connected": False, "serial": "", "stale": False}
+            return _last_device
+        err = "adb devices 未返回设备清单"
     except Exception as e:  # noqa: BLE001 - 查不到设备不是错误，只是没连
         err = str(e)
 
@@ -95,6 +98,12 @@ def _reader(proc: subprocess.Popen, sink: list) -> None:
                 del sink[:1000]
     except (ValueError, OSError):
         pass
+    proc.wait()
+    finished = time.time()
+    with _job_lock:
+        # 旧任务退出时，用户可能已启动下一轮。
+        if _job["proc"] is proc:
+            _job["finished"] = finished
 
 
 def start_job(argv: list[str], label: str) -> dict:
@@ -104,9 +113,15 @@ def start_job(argv: list[str], label: str) -> dict:
             return {"ok": False, "error": "已经有一轮在跑了，先停掉"}
 
         log: list[str] = []
+        record_id = runs.new_id() if argv[0] == "duel.py" else ""
+        try:
+            original_ime = duel.shell("settings get secure default_input_method", timeout=5).strip()
+        except (OSError, subprocess.TimeoutExpired):
+            original_ime = ""
         proc = subprocess.Popen(
-            [sys.executable, *argv],
+            [sys.executable, "-X", "utf8", "-u", *argv],
             cwd=str(ROOT),
+            env={**os.environ, "BFFD_RUN_ID": record_id},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -114,7 +129,8 @@ def start_job(argv: list[str], label: str) -> dict:
             errors="replace",
             bufsize=1,
         )
-        _job.update(proc=proc, log=log, run_id=label, started=time.time())
+        _job.update(proc=proc, log=log, run_id=label, record_id=record_id, started=time.time(), finished=0.0,
+                    original_ime=original_ime, stopped=False)
         threading.Thread(target=_reader, args=(proc, log), daemon=True).start()
         return {"ok": True, "label": label}
 
@@ -129,6 +145,21 @@ def stop_job() -> dict:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
+        _job["stopped"] = True
+        # Windows 强制终止进程时，子进程恢复输入法的 finally 不会执行。
+        original_ime = _job.get("original_ime")
+        if original_ime and original_ime not in ("null", duel.ADB_IME):
+            try:
+                if duel.shell("settings get secure default_input_method", timeout=5).strip() == duel.ADB_IME:
+                    duel.set_ime(original_ime)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                _job["log"].append(f"  [ui] 恢复输入法失败：{e}")
+        record_id = _job.get("record_id")
+        if record_id:
+            record = next((r for r in runs.load_all() if r["id"] == record_id), None)
+            if record and record["status"] == "running":
+                runs.finish(record, "stopped")
         _job["log"].append("  [ui] 已被手动停止")
         return {"ok": True}
 
@@ -139,8 +170,9 @@ def job_state() -> dict:
         running = proc is not None and proc.poll() is None
         return {
             "running": running,
+            "stopped": _job.get("stopped", False),
             "label": _job["run_id"],
-            "elapsed": int(time.time() - _job["started"]) if _job["started"] else 0,
+            "elapsed": int((_job["finished"] or time.time()) - _job["started"]) if _job["started"] else 0,
             "exit": None if running or proc is None else proc.returncode,
             "log": _job["log"][-200:],
         }
@@ -225,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self, rel: str) -> None:
         target = (WEB_DIR / rel).resolve()
         # 防目录穿越：解析后的路径必须还在 web/ 里
-        if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
+        if not target.is_relative_to(WEB_DIR.resolve()) or not target.is_file():
             self._json({"error": "not found"}, 404)
             return
         data = target.read_bytes()
@@ -240,12 +272,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if not n:
-            return {}
-        try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
-        except ValueError:
-            return {}
+        if n <= 0:
+            raise ValueError("请求需要 JSON 对象")
+        body = json.loads(self.rfile.read(n).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("请求需要 JSON 对象")
+        return body
 
     # ---- 路由 ----
 
@@ -265,44 +297,59 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        body = self._body()
+        if self.headers.get_content_type() != "application/json":
+            self._json({"ok": False, "error": "需要 application/json"}, 415)
+            return
+        try:
+            body = self._body()
+        except ValueError as e:
+            self._json({"ok": False, "error": str(e)}, 400)
+            return
 
         try:
             if path == "/api/config":
                 self._json({"ok": True, "config": config.save(body)})
 
             elif path == "/api/start":
-                topic = (body.get("topic") or "").strip()
+                cfg = config.load()
+                config.merge(cfg, body)
+                topic = cfg["topic"].strip()
                 if not topic:
                     self._json({"ok": False, "error": "主题不能为空"}, 400)
                     return
-                cfg = config.load()
-                rounds = int(body.get("max_rounds") or cfg.get("max_rounds", 5))
-                who = str(body.get("starter") or cfg.get("starter", "deepseek")).lower()
+                rounds, who = cfg["max_rounds"], cfg["starter"]
                 argv = ["duel.py", topic, str(rounds), who]
-                if not body.get("use_memory", cfg.get("use_memory", True)):
-                    argv.append("no-memory")
-                if not body.get("use_split", cfg.get("use_split", True)):
-                    argv.append("no-split")
+                argv.append("memory" if cfg["use_memory"] else "no-memory")
+                argv.append("split" if cfg["use_split"] else "no-split")
+                argv.append("converge" if cfg["auto_converge"] else "no-converge")
                 self._json(start_job(argv, f"duel {rounds} 轮 · {topic[:16]}"))
 
             elif path == "/api/stop":
                 self._json(stop_job())
 
             elif path == "/api/memory/init":
-                hists = body.get("histories") or memory.HISTORIES
-                cg = (hists.get("chatgpt") or "").strip()
-                ds = (hists.get("deepseek") or "").strip()
-                # 标题都为空就不传 —— memory.py 收到空标题会去找空名字的会话
-                argv = ["memory.py", "init"] + ([cg, ds] if cg and ds else [])
+                hists = body.get("histories", memory.HISTORIES)
+                if not isinstance(hists, dict) or not all(
+                    isinstance(hists.get(key), str) and hists[key].strip()
+                    for key in ("chatgpt", "deepseek")
+                ):
+                    raise ValueError("请填写两个历史会话标题")
+                argv = ["memory.py", "init", hists["chatgpt"].strip(), hists["deepseek"].strip()]
                 self._json(start_job(argv, "初始化记忆"))
 
             elif path == "/api/memory/refresh":
-                memory.refresh_shared()
+                with _job_lock:
+                    proc = _job["proc"]
+                    if proc and proc.poll() is None:
+                        self._json({"ok": False, "error": "请等当前任务结束后重建共享记忆"}, 409)
+                        return
+                    memory.refresh_shared()
                 self._json({"ok": True, "memory": full_state()["memory"]})
 
             else:
                 self._json({"error": "not found"}, 404)
+        except (TypeError, ValueError) as e:
+            self._json({"ok": False, "error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001 - 任何异常都变成 JSON，前端好显示
             self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 

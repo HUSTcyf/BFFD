@@ -11,12 +11,15 @@
       "starter": "deepseek",
       "max_rounds": 5,
       "use_memory": true,
-      "status": "running" | "done" | "failed",
+      "auto_converge": true,
+      "end_reason": "converged" | "max_rounds" | "",
+      "memory_updates": {"deepseek": true, "chatgpt": true},
+      "status": "running" | "done" | "failed" | "stopped",
       "started": "2026-12-10 01:30:00",
       "ended": "",
       "messages": [
         {"round": 0, "speaker": "user", "text": "主题原文", "ts": "..."},
-        {"round": 1, "speaker": "deepseek", "text": "...", "ts": "..."},
+        {"round": 1, "speaker": "deepseek", "text": "...", "ts": "...", "suggests_end": true},
         ...
       ]
     }
@@ -30,6 +33,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -56,35 +61,48 @@ def _write(run: dict) -> None:
         print(f"  [run] WARN: 写运行记录失败（{e}），不影响对话")
 
 
-def start(topic: str, starter: str, max_rounds: int, use_memory: bool) -> dict:
+def new_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def start(topic: str, starter: str, max_rounds: int, use_memory: bool, auto_converge: bool = True) -> dict:
     """开一条新记录，返回它。"""
     run = {
-        "id": time.strftime("%Y%m%d-%H%M%S"),
+        "id": new_id(),
         "topic": topic,
         "starter": starter,
         "max_rounds": max_rounds,
         "use_memory": use_memory,
+        "auto_converge": auto_converge,
+        "end_reason": "",
         "status": "running",
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         "ended": "",
         "messages": [],
     }
+    assigned = os.environ.get("BFFD_RUN_ID", "")
+    if re.fullmatch(r"\d{8}-\d{6}-\d{6}", assigned):
+        run["id"] = assigned
     _write(run)
     return run
 
 
-def add_message(run: dict | None, speaker: str, text: str, round_no: int) -> None:
+def add_message(run: dict | None, speaker: str, text: str, round_no: int, *,
+                suggests_end: bool = False, end_reason: str = "") -> None:
     """追加一条发言。run 为 None 时直接跳过（录制没开起来）。"""
     if run is None or not text.strip():
         return
-    run["messages"].append(
-        {
-            "round": round_no,
-            "speaker": speaker,
-            "text": text.strip(),
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-    )
+    message = {
+        "round": round_no,
+        "speaker": speaker,
+        "text": text.strip(),
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if suggests_end:
+        message["suggests_end"] = True
+    run["messages"].append(message)
+    if end_reason:
+        run["end_reason"] = end_reason
     _write(run)
 
 

@@ -35,6 +35,7 @@
       <div class="device" id="device">
         <span class="dot"></span>
         <span class="device-text">检测设备中…</span>
+        <span class="device-serial"></span>
       </div>
       <button class="nav-btn" id="navChat" data-view="chat">
         <svg viewBox="0 0 24 24" width="16" height="16"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.5-4.9A8 8 0 1 1 21 12z" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linejoin="round"/></svg>
@@ -50,22 +51,17 @@
   <!-- ============ 右侧主区 ============ -->
   <main class="main">
 
-    <!-- 顶部：右上角显眼位置放标题 / topic / 轮数 -->
+    <!-- 标题占据剩余宽度，状态与统计随窗口换行 -->
     <header class="topbar">
-      <div class="topbar-left">
-        <div class="run-state" id="runState">
-          <span class="pulse"></span>
-          <span id="runStateText">空闲</span>
-        </div>
-        <div class="round-track" id="roundTrack"></div>
-      </div>
-
+      <h1 class="settings-title" id="settingsTitle" hidden>设置</h1>
       <div class="topic-card" id="topicCard">
-        <div class="topic-eyebrow">
-          <span class="topic-tag">TOPIC</span>
-          <span class="topic-meta" id="topicMeta">—</span>
+        <div class="topic-copy">
+          <div class="topic-eyebrow">
+            <span class="topic-tag">对话主题</span>
+            <span class="topic-meta" id="topicMeta"></span>
+          </div>
+          <h1 class="topic-title" id="topicTitle">新建对话</h1>
         </div>
-        <h1 class="topic-title" id="topicTitle">还没有对话</h1>
         <div class="topic-stats">
           <div class="stat">
             <span class="stat-k">轮数</span>
@@ -85,31 +81,42 @@
           </div>
         </div>
       </div>
+      <div class="run-summary">
+        <div class="run-state" id="runState">
+          <span class="pulse"></span>
+          <span id="runStateText">空闲</span>
+        </div>
+        <div class="round-track" id="roundTrack" aria-hidden="true"></div>
+      </div>
     </header>
 
     <!-- 对话视图 -->
     <section class="view view--chat" id="viewChat">
+      <img src="assets/whale_full.png" alt="" class="deco deco--whale" aria-hidden="true">
+      <img src="assets/dragon_full.png" alt="" class="deco deco--dragon" aria-hidden="true">
       <div class="stage">
-        <img src="assets/whale_full.png" alt="" class="deco deco--whale" aria-hidden="true">
-        <img src="assets/dragon_full.png" alt="" class="deco deco--dragon" aria-hidden="true">
-
         <div class="stream" id="stream"></div>
       </div>
 
       <!-- 底部：新建对话的输入条 -->
       <div class="composer" id="composer">
         <div class="composer-row">
-          <input type="text" id="topicInput" class="composer-input" placeholder="这一轮聊什么？比如：程序员要不要写单元测试" autocomplete="off">
-          <button class="btn btn--primary" id="startBtn">开始对话</button>
+          <input type="text" id="topicInput" class="composer-input" aria-label="对话主题" placeholder="这一轮聊什么？" autocomplete="off">
+          <button class="btn btn--primary" id="startBtn">
+            开始对话
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+          </button>
         </div>
         <div class="composer-hint">
-          <span>轮数 <b id="hintRounds">5</b></span>
+          <span>最多 <b id="hintRounds">5</b> 轮</span>
+          <span class="sep">·</span>
+          <span>自动收尾 <b id="hintConverge">开</b></span>
           <span class="sep">·</span>
           <span>发起方 <b id="hintStarter">DeepSeek</b></span>
           <span class="sep">·</span>
           <span>记忆 <b id="hintMemory">开</b></span>
           <span class="sep">·</span>
-          <span class="hint-warn">跑的时候别碰手机</span>
+          <span class="hint-warn">运行中请勿操作手机</span>
         </div>
       </div>
     </section>
@@ -196,7 +203,7 @@
                 <input type="number" id="cfgRounds" class="input input--num" min="1" max="50">
                 <button type="button" class="step-btn" data-step="1">+</button>
               </div>
-              <span class="field-hint">一轮 = 一方回答 + 传给另一方</span>
+              <span class="field-hint">一方回复算一轮，最后一条不再发送</span>
             </label>
 
             <label class="field">
@@ -218,7 +225,7 @@
               <span class="field-hint">秒。长文要调大</span>
             </label>
 
-            <label class="field">
+            <div class="field">
               <span class="field-label">开关</span>
               <div class="toggles">
                 <label class="toggle">
@@ -231,9 +238,15 @@
                   <span class="toggle-track"><span class="toggle-thumb"></span></span>
                   <span class="toggle-text">竖屏分屏</span>
                 </label>
+                <label class="toggle">
+                  <input type="checkbox" id="cfgConverge" aria-describedby="convergeHelp">
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span class="toggle-text">自动收尾</span>
+                </label>
               </div>
+              <span class="field-hint" id="convergeHelp">双方连续建议结束时提前停止。有分歧可继续聊到上限。</span>
               <span class="field-hint">关掉分屏会全屏轮流切 App</span>
-            </label>
+            </div>
           </div>
         </div>
 
@@ -242,7 +255,7 @@
           <div class="block-head">
             <div>
               <h2 class="block-title">记忆配置</h2>
-              <p class="block-desc">条目数有界，所以种子长度有界 —— 跑多少轮都不膨胀。</p>
+              <p class="block-desc">开启记忆后，双方在收尾回复中一并总结，无需额外提问。总结不足时保留原记忆。</p>
             </div>
           </div>
 
@@ -351,8 +364,8 @@
     <div class="modal-icon">!</div>
     <h3 class="modal-title">从零初始化记忆？</h3>
     <p class="modal-text">
-      会先<b>清空</b>两个 AI 现有的全部记忆（旧版本自动存进 <code>memory/history/</code>，可以回滚），
-      然后打开下面两段历史会话重新抽取：
+      从下面两段历史会话抽取事实。两边都成功后，旧记忆会存进
+      <code>memory/history/</code>，然后用新结果覆盖。
     </p>
     <div class="modal-hists">
       <div class="modal-hist">

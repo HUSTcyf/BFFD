@@ -22,6 +22,8 @@ runs/
 
 # 界面调试截图
 _shot_*.png
+.playwright-cli/
+output/playwright/
 
 # 立绘原图（从萌娘百科下的，版权归原作者，不进版本库）
 web/assets/whale.png

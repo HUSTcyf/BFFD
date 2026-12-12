@@ -38,6 +38,7 @@ import os
 import re
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
 import duel
@@ -88,6 +89,7 @@ MAX_FACT_LEN = int(_CFG.get("max_fact_len", 60))
 EXTRACT_PROMPT = (
     "【抽取要求】\n"
     "请从我们这段对话里抽取值得长期记住的事实，每条一行，最多 8 条。\n"
+    "忽略对话流程、收尾约定和结束标记，本次抽取不附加任何标记。\n"
     "每行格式：类别|关键词|事实\n"
     "类别只能是：角色 / 设定 / 风格 / 事件\n"
     "关键词用逗号分隔，2~4 个，用于后续检索。\n"
@@ -185,7 +187,7 @@ def wait_new_answer(
     exclude_exact: str = "",
     timeout: float = 180.0,
     poll: float = 2.0,
-    stable_polls: int = 3,
+    stable_polls: int = 2,
 ) -> str:
     """等一条**新**回答生成完，返回它的文本。
 
@@ -197,31 +199,25 @@ def wait_new_answer(
 
     返回空串表示超时。
     """
-    t0 = time.time()
-    started = False
     last = ""
     stable = 0
-
-    while time.time() - t0 < timeout:
-        cur = read_answer(dump_tree(spec=spec), spec, exclude_exact=exclude_exact)
-
-        if not started:
-            if cur and cur != baseline:
-                started = True
-                last = cur
-                stable = 0
-                print(f"  [wait] 新回答开始生成（{len(cur)} 字）")
-        else:
-            if cur == last:
-                stable += 1
-                if stable >= stable_polls:
-                    print(f"  [wait] 生成完成（{len(cur)} 字，稳定 {stable_polls} 次）")
-                    return cur
-            else:
-                stable = 0
-                last = cur
-
-        time.sleep(poll)
+    for root in duel.poll_trees(spec, time.monotonic() + timeout, poll):
+        if not len(root) or duel.is_generating(root, spec):
+            last, stable = "", 0
+            continue
+        cur = read_answer(root, spec, exclude_exact=exclude_exact)
+        if not cur or cur == baseline:
+            last, stable = "", 0
+            continue
+        if duel.is_done(root, spec, exclude_exact):
+            print(f"  [wait] 新回答已完成（{len(cur)} 字，已见操作行）")
+            return cur
+        # 长回复可能将操作行挤出可视区。只有连续、非空的新正文才可累计稳定次数。
+        stable = stable + 1 if cur == last else 0
+        last = cur
+        if stable >= stable_polls:
+            print(f"  [wait] 生成完成（{len(cur)} 字，稳定 {stable_polls} 次）")
+            return cur
 
     print("  [wait] TIMEOUT")
     return ""
@@ -343,7 +339,7 @@ def _snapshot(path: Path, key: str) -> None:
     if not path.exists():
         return
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     shutil.copy2(path, HISTORY_DIR / f"{key}_{stamp}.json")
 
     snaps = sorted(HISTORY_DIR.glob(f"{key}_*.json"))
@@ -481,7 +477,7 @@ def retrieve(key: str, topic: str, top_k: int = TOP_K) -> list[dict]:
     # 角色类无条件保留（最多 2 条），其余按分数补足。
     # 用 id 排除而不是 `not in`：后者会按值比较 dict，
     # 两条内容相同的条目会被连带误删。
-    roles = [f for f in scored if f.get("category") == "角色"][:2]
+    roles = [f for f in scored if f.get("category") == "角色"][: max(0, min(2, top_k))]
     role_ids = {id(f) for f in roles}
     rest = [f for f in scored if id(f) not in role_ids][: max(0, top_k - len(roles))]
     return roles + rest
@@ -547,7 +543,7 @@ def extract_from_history(spec: AppSpec, title: str) -> list[dict]:
 
 # 「只增不减」的类别：这些是身份/世界观层面的硬设定，丢了就找不回来。
 # 事件、风格仍然走替换（有损），因为它们会随对话推进而过时。
-KEEP_ALWAYS = tuple(_CFG.get("keep_always") or ("角色", "设定"))
+KEEP_ALWAYS = tuple(_CFG.get("keep_always", ("角色", "设定")))
 
 
 def merge_facts(old: list[dict], new: list[dict]) -> list[dict]:
@@ -580,29 +576,16 @@ def merge_facts(old: list[dict], new: list[dict]) -> list[dict]:
     return merged
 
 
-def update_after_run(spec: AppSpec, key: str) -> bool:
-    """跑完一轮后重新抽取事实条目，角色/设定**只增不减**，其余替换。
-
-    见 merge_facts 的说明。旧实现整份替换，会永久丢掉没被重新抽到的
-    核心设定。
-    """
-    mem = load_memory()
-    old = mem.get(key, {}).get("facts") or []
-    if not old:
-        print(f"  [upd] {key} 还没有记忆，跳过")
-        return False
-
-    print(f"\n--- 更新 {spec.name} 的记忆 ---")
-    out = _ask(spec, EXTRACT_PROMPT)
-    if not out:
-        print("  [upd] FAIL: 没拿到抽取结果，保留旧记忆")
-        return False
-
-    facts = parse_facts(out)
+def update_from_summary(key: str, summary: str) -> bool:
+    """合并本次最后发言附带的总结。缺失、重复或过短时保留原记忆，不追问。"""
+    print(f"\n--- 更新 {key} 的记忆 ---")
+    facts = merge_facts([], parse_facts(summary))[:8]
     if len(facts) < 2:
         print(f"  [upd] 只解析出 {len(facts)} 条，保留旧记忆")
         return False
 
+    mem = load_memory()
+    old = mem.get(key, {}).get("facts") or []
     merged = merge_facts(old, facts)
     src = mem.get(key, {}).get("source_title") or "incremental"
     save_facts(key, src, merged)
@@ -629,7 +612,7 @@ def refresh_shared() -> None:
             seen.add(sig)
             shared.append(f)
 
-    if shared:
+    if shared or mem.get("shared", {}).get("facts"):
         save_facts("shared", "both", shared)
         print(f"  [mem] 共享记忆 {len(shared)} 条（只含角色/设定/风格）")
 
@@ -656,9 +639,9 @@ def reset_memory() -> dict[str, int]:
 def init_from_histories(histories: dict | None = None) -> dict[str, int]:
     """从指定的历史会话**从零**重建两份记忆。
 
-    和 update_after_run 的区别：
+    和 update_from_summary 的区别：
       update 是在旧记忆基础上增量合并（角色/设定只增不减）
-      init    是先清空再抽取 —— 旧记忆一条不留，只保留历史会话里能抽到的
+      init    两边都抽取成功后，用历史会话中的事实覆盖旧记忆
 
     什么时候用 init：记忆被聊歪了（比如两个 AI 互相把对方的设定记成自己的），
     增量合并永远修不回来，因为旧条目还躺在里面。
@@ -668,24 +651,23 @@ def init_from_histories(histories: dict | None = None) -> dict[str, int]:
     """
     histories = histories or HISTORIES
 
-    print("\n=== 初始化记忆：先清空 ===")
-    cleared = reset_memory()
-
-    result: dict[str, int] = {}
+    extracted = {}
     for key, title in histories.items():
         if key not in ("chatgpt", "deepseek"):
             print(f"  [init] 跳过未知 key {key!r}")
             continue
         spec = duel.CHATGPT if key == "chatgpt" else duel.DEEPSEEK
         facts = extract_from_history(spec, title)
-        if facts:
-            save_facts(key, title, facts)
-            result[key] = len(facts)
-        else:
-            print(f"  [init] WARN: {key} 没抽到事实，记忆保持为空")
+        if not facts:
+            print(f"  [init] {key} 没抽到事实，保留原记忆")
+            return {}
+        extracted[key] = facts
 
+    for key, facts in extracted.items():
+        save_facts(key, histories[key], facts)
     refresh_shared()
-    print(f"\n=== 初始化完成：{cleared} -> {result} ===")
+    result = {key: len(facts) for key, facts in extracted.items()}
+    print(f"\n=== 初始化完成：{result} ===")
     return result
 
 
@@ -705,7 +687,7 @@ def main() -> None:
     if len(sys.argv) < 2:
         print(__doc__)
         print("用法:")
-        print("  python memory.py init               # 清空并从两段历史从零重建记忆")
+        print("  python memory.py init               # 从两段历史重建记忆，两边成功后覆盖")
         print("  python memory.py init <chatgpt标题> <deepseek标题>   # 指定历史会话标题")
         print("  python memory.py extract            # 从两段历史抽取事实条目（不清空）")
         print("  python memory.py show               # 看当前记忆")
@@ -718,12 +700,14 @@ def main() -> None:
 
     if cmd == "init":
         if not duel.wake_and_unlock():
-            print("手机未解锁，退出")
-            return
+            sys.exit("手机未解锁，退出")
         hists = dict(HISTORIES)
-        if len(sys.argv) >= 4:
+        if len(sys.argv) not in (2, 4):
+            sys.exit("请同时指定 ChatGPT 和 DeepSeek 会话标题")
+        if len(sys.argv) == 4:
             hists = {"chatgpt": sys.argv[2], "deepseek": sys.argv[3]}
-        init_from_histories(hists)
+        if not init_from_histories(hists):
+            sys.exit(1)
 
     elif cmd == "extract":
         for key, title in HISTORIES.items():

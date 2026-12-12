@@ -73,10 +73,23 @@
 
   // ---------------------------------------------------------------- 数据
 
+  // 设置页连续改动时按操作顺序保存，避免较早的请求覆盖新值。
+  let configQueue = Promise.resolve();
+
   async function refresh() {
     try {
-      S.state = await api('/api/state');
-      renderAll();
+      const writes = configQueue;
+      await writes;
+      const state = await api('/api/state');
+      // 拉取状态的途中又有修改，这份配置已过时。
+      if (S.state && writes !== configQueue) state.config = S.state.config;
+      const configChanged = JSON.stringify(S.state?.config) !== JSON.stringify(state.config);
+      const runsChanged = JSON.stringify(S.state?.runs) !== JSON.stringify(state.runs);
+      const memoryChanged = JSON.stringify(S.state?.memory) !== JSON.stringify(state.memory);
+      S.state = state;
+      renderAll({ configChanged, runsChanged, memoryChanged });
+      if (S.state.job?.running) startPolling();
+      else stopPolling();
     } catch (e) {
       toast('读状态失败：' + e.message, 'err');
     }
@@ -96,36 +109,41 @@
 
   // ---------------------------------------------------------------- 渲染
 
-  function renderAll() {
+  function renderAll({ configChanged = false, runsChanged = true, memoryChanged = false } = {}) {
     if (!S.state) return;
     renderDevice();
-    renderHistory();
+    if (runsChanged) {
+      renderHistory();
+      renderStream();
+    }
     renderTopbar();
-    renderStream();
-    renderMemory();
-    renderConfig();
+    if (memoryChanged) renderMemory();
+    if (configChanged) {
+      renderConfig();
+      applyUi();
+    }
     renderLog();
-    applyUi();
   }
 
   function renderDevice() {
     const d = S.state.device || {};
     const el = $('device');
     const txt = el.querySelector('.device-text');
+    el.querySelector('.device-serial').textContent = d.connected ? d.serial : '';
     el.classList.toggle('is-on', !!d.connected);
     el.classList.toggle('is-off', !d.connected);
     if (d.connected && d.stale) {
       // 上次查到了、这次没查到：不能谎报未连接
       el.classList.remove('is-off');
       el.classList.add('is-on');
-      txt.textContent = `手机已连接 · ${d.serial}`;
+      txt.textContent = '手机已连接';
       el.title = '本次检测未响应，显示的是上一次的结果';
     } else if (d.connected) {
-      txt.textContent = `手机已连接 · ${d.serial}`;
-      el.title = '';
+      txt.textContent = '手机已连接';
+      el.title = d.serial;
     } else {
-      txt.textContent = '手机未连接（adb devices 看不到）';
-      el.title = d.error || '';
+      txt.textContent = '手机未连接';
+      el.title = d.error || 'adb devices 未检测到在线设备';
     }
   }
 
@@ -141,7 +159,7 @@
       .map((r) => {
         const sp = SPEAKER[r.starter] || SPEAKER.deepseek;
         const n = (r.messages || []).filter((m) => m.speaker !== 'user').length;
-        const st = r.status === 'running' ? 'running' : r.status === 'done' ? 'done' : 'failed';
+        const st = ['running', 'done', 'failed'].includes(r.status) ? r.status : 'stopped';
         return `
           <button class="hist-item${r.id === cur?.id ? ' is-active' : ''}" data-run="${esc(r.id)}">
             <img class="hist-avatar" src="${sp.avatar}" alt="">
@@ -149,7 +167,7 @@
               <div class="hist-title">${esc(r.topic)}</div>
               <div class="hist-meta">
                 <span class="hist-badge hist-badge--${st}"></span>
-                <span>${n} 条发言</span>
+                <span>${n} 条发言${r.status === 'done' && r.end_reason === 'converged' ? ' · 已收敛' : ''}</span>
                 <span>·</span>
                 <span>${fmtTime(r.started)}</span>
               </div>
@@ -170,17 +188,22 @@
     let label = '空闲';
     if (job.running) {
       cls = 'is-running';
-      label = `运行中 · ${job.label || ''} · ${job.elapsed}s`;
+      label = `运行中 · ${job.elapsed}s`;
     } else if (run) {
       cls = run.status === 'done' ? 'is-done' : run.status === 'failed' ? 'is-failed' : '';
-      label = run.status === 'done' ? '已完成' : run.status === 'failed' ? '中途失败' : '已停止';
+      label = run.status === 'done' ? (run.end_reason === 'converged' ? '已收敛' : '已完成') :
+        run.status === 'failed' ? '中途失败' : '已停止';
     }
     el.className = 'run-state ' + cls;
+    el.title = job.running ? job.label || '' : '';
     txt.textContent = label;
 
+    $('topicCard').classList.toggle('is-empty', !run);
+    $('topicTitle').title = run?.topic || '';
+    $('topicMeta').title = run?.id || '';
     if (!run) {
-      $('topicTitle').textContent = '还没有对话';
-      $('topicMeta').textContent = '在下方填一个主题开始';
+      $('topicTitle').textContent = '新建对话';
+      $('topicMeta').textContent = '';
       $('statRounds').textContent = '0 / 0';
       $('statStarter').textContent = '—';
       $('statMemory').textContent = '—';
@@ -192,40 +215,62 @@
     const msgs = run.messages || [];
     const replies = msgs.filter((m) => m.speaker !== 'user');
     const max = run.max_rounds || 0;
-    // 每一轮产生 2 条发言（一来一回），所以完成的轮数 = 发言数 / 2 向上取整
-    const doneRounds = Math.min(max, Math.ceil(replies.length / 2));
+    const doneRounds = replies.reduce((latest, m) => Math.max(latest, Number(m.round) || 0), 0);
 
     $('topicTitle').textContent = run.topic;
-    $('topicMeta').textContent = `${run.started || ''} · 记录 ${run.id}`;
+    $('topicMeta').textContent = run.started || '';
     $('statRounds').textContent = `${doneRounds} / ${max}`;
     $('statStarter').textContent = SPEAKER[run.starter]?.name || '—';
     $('statMemory').textContent = run.use_memory ? '已注入' : '关闭';
-    $('statChars').textContent = msgs.reduce((a, m) => a + (m.text || '').length, 0);
+    // 与后端 Python 的 len 一致，非 BMP 字符（例如 🌊）只计一次。
+    $('statChars').textContent = msgs.reduce((sum, m) => sum + Array.from(m.text || '').length, 0);
 
     const pips = [];
     for (let i = 1; i <= max; i++) {
-      const c = i <= doneRounds ? 'is-done' : i === doneRounds + 1 && run.status === 'running' ? 'is-now' : '';
+      const c = i <= doneRounds ? 'is-done' :
+        i === doneRounds + 1 && run.status === 'running' && !run.end_reason ? 'is-now' : '';
       pips.push(`<span class="round-pip ${c}"></span>`);
     }
+    $('roundTrack').classList.toggle('is-dense', max > 18);
     $('roundTrack').innerHTML = pips.join('');
+  }
+
+  // 在文末时跟随最新消息。回看历史时保留已读比例，避免窗口变窄后跳回上文。
+  let streamProgress = 1;
+  let streamWidth = 0;
+  let streamHeight = 0;
+  let displayedRun = null;
+
+  function fitStream() {
+    const box = $('stream');
+    if (!box.clientWidth || !box.clientHeight) return;
+    streamWidth = box.clientWidth;
+    streamHeight = box.clientHeight;
+    box.scrollTop = streamProgress * (box.scrollHeight - box.clientHeight);
   }
 
   function renderStream() {
     const box = $('stream');
     const run = currentRun();
+    const runId = run?.id || null;
+    const oldTop = box.scrollTop;
+    const changed = displayedRun !== runId;
+    if (changed) streamProgress = 1;
+    displayedRun = runId;
+    $('viewChat').classList.toggle('is-empty', !run);
 
     if (!run) {
       box.innerHTML = `
         <div class="empty">
           <div class="empty-avatars">
-            <img src="assets/whale_avatar.png" alt="">
-            <img src="assets/dragon_avatar.png" alt="">
+            <img src="assets/whale_avatar.png" alt="鲸鱼娘">
+            <svg width="36" height="24" viewBox="0 0 36 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 7h26l-5-5M31 17H5l5 5"/>
+            </svg>
+            <img src="assets/dragon_avatar.png" alt="龙娘">
           </div>
           <div class="empty-title">让两个 AI 自己聊起来</div>
-          <div class="empty-text">
-            填一个主题，脚本会驱动手机上的 DeepSeek 和 ChatGPT 互传回答。<br>
-            左边是鲸鱼娘，右边是龙娘，最新的发言会高亮。
-          </div>
+          <div class="empty-text">输入一个主题，让手机上的 DeepSeek 和 ChatGPT 轮流回应。</div>
         </div>`;
       return;
     }
@@ -267,19 +312,27 @@
               <span class="msg-name">${esc(sp.name)}</span>
               <span>${esc(sp.sub)}</span>
               <span>${fmtTime(m.ts)}</span>
-              ${isLatest ? '<span class="msg-new">最新</span>' : ''}
+              ${m.suggests_end ? '<span class="msg-end">建议收尾</span>' :
+                isLatest ? '<span class="msg-new">最新</span>' : ''}
             </div>
             <div class="msg-bubble">${esc(m.text)}</div>
           </div>
         </div>`);
     });
 
+    if (run.status === 'done' && run.end_reason && latestIdx >= 0) {
+      const reason = run.end_reason === 'converged' ? '双方均建议收尾' : '已到轮数上限';
+      const updates = Object.entries(run.memory_updates || {}).map(([key, ok]) =>
+        `${SPEAKER[key]?.sub || key} ${ok ? '记忆已更新' : '保留原记忆'}`);
+      parts.push(`<div class="end-note" role="status">
+        ${reason}，对话在第 ${esc(msgs[latestIdx].round)} 轮结束
+        ${updates.length ? `<small>${esc(updates.join(' · '))}</small>` : ''}
+      </div>`);
+    }
     box.innerHTML = parts.join('');
 
-    // 滚到最新那条
-    const latest = box.querySelector('.msg.is-latest');
-    if (latest) latest.scrollIntoView({ block: 'end', behavior: 'smooth' });
-    else box.scrollTop = box.scrollHeight;
+    if (streamProgress === 1) fitStream();
+    else box.scrollTop = oldTop;
   }
 
   function renderMemory() {
@@ -339,8 +392,10 @@
     fill('memShared', mem.shared, true);
 
     const hists = mem.histories || {};
-    if (hists.chatgpt) $('cfgHistChatgpt').value = hists.chatgpt;
-    if (hists.deepseek) $('cfgHistDeepseek').value = hists.deepseek;
+    for (const [id, title] of [['cfgHistChatgpt', hists.chatgpt], ['cfgHistDeepseek', hists.deepseek]]) {
+      const field = $(id);
+      if (!field.defaultValue && title) field.defaultValue = title;
+    }
   }
 
   function renderConfig() {
@@ -353,6 +408,7 @@
     $('cfgHistoryKeep').value = c.history_keep ?? 20;
     $('cfgMemory').checked = c.use_memory !== false;
     $('cfgSplit').checked = c.use_split !== false;
+    $('cfgConverge').checked = c.auto_converge !== false;
 
     document.querySelectorAll('#cfgStarter .seg-btn').forEach((b) => {
       b.classList.toggle('is-on', b.dataset.val === (c.starter || 'deepseek'));
@@ -364,8 +420,12 @@
       (cat) => `<button type="button" class="chip${keep.includes(cat) ? ' is-on' : ''}" data-cat="${cat}">${cat}</button>`
     ).join('');
 
-    // 底部提示跟着配置走
+    renderConfigHints(c);
+  }
+
+  function renderConfigHints(c) {
     $('hintRounds').textContent = c.max_rounds ?? 5;
+    $('hintConverge').textContent = c.auto_converge === false ? '关' : '开';
     $('hintStarter').textContent = SPEAKER[c.starter]?.name || '鲸鱼娘';
     $('hintMemory').textContent = c.use_memory === false ? '关' : '开';
   }
@@ -380,7 +440,7 @@
 
     $('logTitle').textContent = job.running
       ? `运行中 · ${job.label || ''} · ${job.elapsed}s`
-      : job.exit === 0 ? '已完成' : job.exit != null ? `已退出（code ${job.exit}）` : '运行日志';
+      : job.stopped ? '已停止' : job.exit === 0 ? '已完成' : job.exit != null ? `已退出（code ${job.exit}）` : '运行日志';
     $('toggleLogBtn').textContent = S.logCollapsed ? '展开' : '收起';
     $('stopBtn').hidden = !job.running;
 
@@ -415,8 +475,7 @@
     $('viewSettings').hidden = view !== 'settings';
     $('navChat').classList.toggle('is-active', view === 'chat');
     $('navSettings').classList.toggle('is-active', view === 'settings');
-    // 设置页不显示当前 topic —— 那是对话视图的东西，
-    // 放在设置页只会占掉首屏空间，把记忆卡片挤下去。
+    $('settingsTitle').hidden = view !== 'settings';
     $('topicCard').hidden = view !== 'chat';
     $('roundTrack').hidden = view !== 'chat';
   }
@@ -431,14 +490,27 @@
     S.pollTimer = null;
   }
 
-  async function saveConfig(patch, quiet) {
-    try {
-      await api('/api/config', patch);
-      await refresh();
-      if (!quiet) toast('配置已保存', 'ok');
-    } catch (e) {
-      toast('保存失败：' + e.message, 'err');
-    }
+  function saveConfig(patch, quiet) {
+    configQueue = configQueue.then(async () => {
+      try {
+        const { config } = await api('/api/config', patch);
+        // 用户可能已经开始编辑下一个字段，保存回执只更新摘要。
+        if (S.state) S.state.config = config;
+        renderConfigHints(config);
+        if (!quiet) toast('配置已保存', 'ok');
+        return true;
+      } catch (e) {
+        toast('保存失败：' + e.message, 'err');
+        return false;
+      }
+    });
+    return configQueue;
+  }
+
+  function numberSetting(id, fallback) {
+    const input = $(id);
+    const n = input.valueAsNumber;
+    return Number.isFinite(n) ? Math.min(+input.max, Math.max(+input.min, Math.trunc(n))) : fallback;
   }
 
   function collectConfig() {
@@ -446,14 +518,15 @@
     const keep = [...document.querySelectorAll('#cfgKeepAlways .chip.is-on')].map((c) => c.dataset.cat);
     return {
       topic: $('cfgTopic').value.trim(),
-      max_rounds: Math.max(1, parseInt($('cfgRounds').value, 10) || 5),
+      max_rounds: numberSetting('cfgRounds', 5),
       starter,
       use_memory: $('cfgMemory').checked,
       use_split: $('cfgSplit').checked,
-      wait_timeout: Math.max(30, parseInt($('cfgTimeout').value, 10) || 180),
-      top_k: Math.max(1, parseInt($('cfgTopK').value, 10) || 6),
-      max_fact_len: Math.max(20, parseInt($('cfgFactLen').value, 10) || 60),
-      history_keep: Math.max(1, parseInt($('cfgHistoryKeep').value, 10) || 20),
+      auto_converge: $('cfgConverge').checked,
+      wait_timeout: numberSetting('cfgTimeout', 180),
+      top_k: numberSetting('cfgTopK', 6),
+      max_fact_len: numberSetting('cfgFactLen', 60),
+      history_keep: numberSetting('cfgHistoryKeep', 20),
       keep_always: keep,
       ui: {
         bg_strength: parseInt($('cfgBg').value, 10) / 100,
@@ -464,14 +537,14 @@
   }
 
   async function startRun() {
-    const topic = $('topicInput').value.trim();
+    const topic = $('topicInput').value.trim() || $('cfgTopic').value.trim();
     if (!topic) {
       toast('先填一个主题', 'err');
       $('topicInput').focus();
       return;
     }
     try {
-      await api('/api/config', collectConfig());
+      if (!await saveConfig(collectConfig(), true)) return;
       await api('/api/start', { topic });
       $('topicInput').value = '';
       S.runId = null; // 看最新那条
@@ -523,6 +596,15 @@
   // ---------------------------------------------------------------- 事件
 
   function bind() {
+    const stream = $('stream');
+    stream.addEventListener('scroll', () => {
+      // 布局变动也会产生滚动事件，等 ResizeObserver 恢复位置后再记下进度。
+      if (stream.clientWidth !== streamWidth || stream.clientHeight !== streamHeight) return;
+      const range = stream.scrollHeight - streamHeight;
+      if (range > 0) streamProgress = range - stream.scrollTop < 12 ? 1 : stream.scrollTop / range;
+    }, { passive: true });
+    new ResizeObserver(fitStream).observe(stream);
+
     $('navChat').onclick = () => switchView('chat');
     $('navSettings').onclick = () => switchView('settings');
     $('newBtn').onclick = () => {
@@ -572,12 +654,21 @@
     };
 
     // 配置：失焦或改动后保存
-    const cfgIds = ['cfgTopic', 'cfgRounds', 'cfgTimeout', 'cfgTopK', 'cfgFactLen', 'cfgHistoryKeep'];
-    cfgIds.forEach((id) => {
-      $(id).addEventListener('change', () => saveConfig(collectConfig()));
+    $('cfgTopic').addEventListener('change', () => saveConfig(collectConfig()));
+    const numbers = {
+      cfgRounds: 'max_rounds', cfgTimeout: 'wait_timeout', cfgTopK: 'top_k',
+      cfgFactLen: 'max_fact_len', cfgHistoryKeep: 'history_keep',
+    };
+    Object.entries(numbers).forEach(([id, key]) => {
+      $(id).addEventListener('change', () => {
+        const config = collectConfig();
+        $(id).value = config[key];
+        saveConfig(config);
+      });
     });
     $('cfgMemory').addEventListener('change', () => saveConfig(collectConfig()));
     $('cfgSplit').addEventListener('change', () => saveConfig(collectConfig()));
+    $('cfgConverge').addEventListener('change', () => saveConfig(collectConfig()));
 
     $('cfgStarter').addEventListener('click', (e) => {
       const b = e.target.closest('.seg-btn');
@@ -636,7 +727,5 @@
 
   bind();
   switchView('chat');
-  refresh().then(() => {
-    if (S.state?.job?.running) startPolling();
-  });
+  refresh();
 })();

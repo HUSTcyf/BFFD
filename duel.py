@@ -3,15 +3,13 @@
 adb 驱动，不往手机装自动化 APK。依赖 adb + ADBKeyboard（灌中文文本用）。
 
 核心流程（每轮）：
-    1. 等 A 生成完      -> 轮询树，检测"复制"按钮出现
-    2. 复制 A 的回答    -> 点它自己的「复制」按钮进剪贴板
-    3. 灌进 B 的输入框  -> 点输入框 + keyevent 279 系统粘贴
-    4. 点 B 的发送按钮  -> 按 content-desc 定位
-    5. 轮数 +1，到上限停
+    1. 等 A 生成完，定位最新回复的操作行
+    2. 可能收尾时只在 A 核对正文与记忆，检查双方建议和轮数上限
+    3. 需要继续才把公开回复发给 B
 
 所有定位都走 content-desc / text / class，**不写死坐标**，
 因为竖屏/横屏/分屏下 bounds 全变，但 desc 和 text 不变。
-唯一的例外是滑动起止点（见 SWIPE_FROM 注释）。
+滚动位置也按当前消息面板和输入框的实际边界计算。
 """
 from __future__ import annotations
 
@@ -19,11 +17,15 @@ import base64
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+
+from convergence import Convergence, contains_notes
+
 
 def _find_adb() -> str:
     """定位 adb。
@@ -51,7 +53,6 @@ def _find_adb() -> str:
 
 ADB = _find_adb()
 ADB_IME = "com.android.adbkeyboard/.AdbIME"
-SOGOU_IME = "com.sohu.inputmethod.sogou.vivo/.SogouIME"
 # MSYS_NO_PATHCONV=1 必须设，否则 Git Bash 会把 /sdcard/xxx 转成
 # D:/WorkBuddy/.../sdcard/xxx。
 ADB_ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
@@ -67,6 +68,8 @@ def adb(*args: str, timeout: int = 60) -> str:
         [ADB, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         env=ADB_ENV,
     )
@@ -119,14 +122,19 @@ def _is_landscape() -> bool:
 def window_rect(root: ET.Element, spec: AppSpec) -> tuple[int, int, int, int]:
     """当前 App 窗口在屏幕上的矩形 (x1, y1, x2, y2)。
 
-    从树里该包**可见**节点的 bounds 取并集。分屏/横屏/自由窗口下，
-    App 只占屏幕一部分，这个矩形就是它真正的活动范围。
+    优先使用最外层窗口。ChatGPT 长段落即使在下半屏，顶部也可能被报成 0。
+    缺少有效外层窗口时再用可见节点的并集。
     """
+    for node in root:
+        if node.get("package") == spec.pkg and node.get("class") == "android.widget.FrameLayout":
+            left, top, right, bottom = bounds_of(node)
+            if left < right and top < bottom:
+                return left, top, right, bottom
     xs: list[int] = []
     ys: list[int] = []
     for n in iter_pkg(root, spec.pkg):
         x1, y1, x2, y2 = bounds_of(n)
-        if (x1, y1, x2, y2) == (0, 0, 0, 0):
+        if x2 <= x1 or y2 <= y1:
             continue
         xs += [x1, x2]
         ys += [y1, y2]
@@ -230,6 +238,7 @@ def exit_all_split() -> None:
 
     不清的话，下一次 moveToSideStage 可能作用在僵尸任务上（实测会锁屏）。
     """
+    global SPLIT_MODE
     out = shell("dumpsys activity recents")
     tids: list[int] = []
     for line in out.splitlines():
@@ -245,6 +254,7 @@ def exit_all_split() -> None:
         time.sleep(1.5)
     if tids:
         print(f"  [split] 清掉 {len(tids)} 个残留分屏任务")
+    SPLIT_MODE = False
 
 
 def ensure_landscape(max_tries: int = 3) -> bool:
@@ -328,7 +338,7 @@ def enter_split_screen(a: AppSpec, b: AppSpec) -> bool:
         return False
 
     # 确认 b 真的自动进了另一侧
-    if not _in_split(b.pkg):
+    if not all(_in_split(spec.pkg) for spec in (a, b)):
         print(f"  [split] WARN: {b.name} 没进分屏。不再补调 moveToSideStage（会锁屏）")
         return False
     print(f"  [split] {b.name} -> 下半屏（自动填入）")
@@ -341,7 +351,7 @@ def _in_split(pkg: str) -> bool:
     """该包是否有任务处于 multi-window 模式。"""
     out = shell("dumpsys activity recents")
     for line in out.splitlines():
-        if "Task{" in line and f":{pkg} " in line and "multi-window" in line:
+        if "Task{" in line and f":{pkg} " in line and "displayId=0 " in line and "mode=multi-window" in line:
             return True
     return False
 
@@ -362,16 +372,42 @@ def exit_split_screen() -> None:
     set_landscape(False)
 
 
-def dump_tree(timeout: int = 120, retries: int = 2, spec: AppSpec | None = None) -> ET.Element:
+_inline_dump = True
+
+
+def _dump_xml(timeout: float) -> str:
+    """一次获取当前树。只在设备不支持直接输出时回退到文件。"""
+    global _inline_dump
+    options = dict(capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=ADB_ENV)
+    if _inline_dump:
+        r = subprocess.run([ADB, "exec-out", "uiautomator", "dump", "/dev/tty"], **options)
+        data = r.stdout
+        # uiautomator 在 XML 后面追加一行写入提示。半截 XML 不可用。
+        start = data.find("<hierarchy")
+        end = data.rfind("</hierarchy>")
+        if not r.returncode and 0 <= start < end:
+            return data[start:end + len("</hierarchy>")]
+        reason = (r.stderr.strip() or data.strip() or "没有返回界面树")
+        if start >= 0 or "/dev/tty" not in reason or "idle state" in reason:
+            raise ValueError(f"uiautomator dump 返回 {r.returncode}，{reason[:150]}")
+        _inline_dump = False
+
+    # 旧设备上先确认本次写入成功，绝不在抓取失败时读取旧坐标。
+    path = "/sdcard/_duel.xml"
+    r = subprocess.run([ADB, "shell", f"uiautomator dump {path}"], **options)
+    if r.returncode or path not in r.stdout:
+        reason = r.stderr.strip() or r.stdout.strip() or "未生成新的界面树"
+        raise ValueError(f"uiautomator dump 返回 {r.returncode}，{reason[:150]}")
+    r = subprocess.run([ADB, "exec-out", "cat", path], **options)
+    if r.returncode or not r.stdout.strip():
+        raise ValueError(f"读取界面树失败，{r.stderr.strip()[:150] or '空树'}")
+    return r.stdout
+
+
+def dump_tree(timeout: float = 120, retries: int = 2, spec: AppSpec | None = None) -> ET.Element:
     """拉当前屏幕的无障碍树。
 
-    用 exec-out cat 而不是 pull：adb pull 不支持写 stdout。
-
-    实测 2026-12-09（1.1 万字长回答）：
-      - 树非常巨大（整篇文本都在树里，bounds 全是 [0,0][0,0]），
-        uiautomator dump 单次就要几十秒，60s 会超时
-      - 超时/被打断后 /sdcard/_duel.xml 会被写成空文件，
-        直接解析会 ParseError，所以要重试
+    优先用 exec-out 读取 XML。超时、空树和动画期间的失败均可重试。
 
     失败时返回空树（只有一个虚拟根），让调用方判成"什么都没找到"，
     而不是抛异常把整个流程打断。
@@ -380,28 +416,15 @@ def dump_tree(timeout: int = 120, retries: int = 2, spec: AppSpec | None = None)
     当前焦点在另一个 App 上，切过去重抓。**分屏下不传 spec 会拿到
     错误的树**，调用方拿不到任何节点却不知道原因。
     """
-    global _last_rotation
-
     def _grab() -> ET.Element:
         global _last_rotation
-        shell("uiautomator dump /sdcard/_duel.xml", timeout=timeout)
-        r = subprocess.run(
-            [ADB, "exec-out", "cat", "/sdcard/_duel.xml"],
-            capture_output=True,
-            timeout=timeout,
-            env=ADB_ENV,
-        )
-        data = r.stdout.decode("utf-8", "replace")
-        if not data.strip():
-            raise ValueError("空树")
-        root = ET.fromstring(data)
+        root = ET.fromstring(_dump_xml(timeout))
         try:
             _last_rotation = int(root.get("rotation") or 0)
         except ValueError:
             _last_rotation = 0
         return root
 
-    last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
             root = _grab()
@@ -412,9 +435,9 @@ def dump_tree(timeout: int = 120, retries: int = 2, spec: AppSpec | None = None)
                     root = _grab()
             return root
         except (subprocess.TimeoutExpired, ET.ParseError, ValueError) as e:
-            last_err = e
-        print(f"  [dump] WARN: 第 {attempt + 1} 次抓树失败（{type(last_err).__name__}），重试")
-        time.sleep(1.5)
+            print(f"  [dump] WARN: 第 {attempt + 1} 次抓树失败（{e}）")
+            if attempt < retries:
+                time.sleep(1.5)
 
     print("  [dump] ERROR: 抓树连续失败，返回空树")
     return ET.fromstring("<hierarchy rotation='0'></hierarchy>")
@@ -479,8 +502,8 @@ class AppSpec:
     name: str
     pkg: str
     # 判停方式：
-    #   "button" -> 检测 done_desc 按钮出现（DeepSeek）
-    #   "stable" -> 检测回答文本长度连续 stable_polls 次不变（ChatGPT）
+    #   "button" -> 检测最新回复的 done_desc 按钮（DeepSeek、ChatGPT）
+    #   "stable" -> 检测回答文本连续 stable_polls 次不变
     done_mode: str = "button"
     done_desc: str = ""
     stable_polls: int = 3
@@ -510,6 +533,8 @@ DEEPSEEK = AppSpec(
     input_hint="发消息",
     exclude_text_re=(
         r"^回答由 AI 生成，仅供参考$"
+        r"|^本回答由\s*AI\s*生成，内容仅供参考，请仔细甄别[。]?$"
+        r"|^已思考[（(]用时\s*\d+(?:\.\d+)?\s*秒[）)]$"
         r"|^深度思考$|^智能搜索$|^发消息.*$"
         r"|^你好，.*$"
     ),
@@ -556,12 +581,53 @@ def node_text(node: ET.Element) -> str:
     return d if len(d) >= len(t) else t
 
 
+def _message_panels(root: ET.Element, spec: AppSpec):
+    """包含正文 TextView 的消息面板，排除输入框和工具栏。"""
+    for node in iter_pkg(root, spec.pkg):
+        if node.get("resource-id") == "chat_message_list":
+            yield node
+        elif node.get("scrollable") == "true" and node.get("class") == "android.view.View":
+            if any(child.get("class") == "android.widget.TextView" and node_text(child)
+                   for child in node.iter("node")):
+                yield node
+
+
+def _message_text_nodes(root: ET.Element, spec: AppSpec) -> set[ET.Element]:
+    return {n for panel in _message_panels(root, spec) for n in panel.iter("node")
+            if n.get("class") == "android.widget.TextView" and n.get("clickable") != "true"}
+
+
+def _copy_action_rows(root: ET.Element, spec: AppSpec) -> dict[int, int]:
+    """返回包含复制按钮的整行纵向范围，包括行内垂直居中的文字标签。"""
+    rows: dict[int, list[str]] = {}
+    copies: dict[int, int] = {}
+    for node in iter_pkg(root, spec.pkg):
+        desc = (node.get("content-desc") or "").strip()
+        if not desc or len(desc) > 12:
+            continue
+        left, top, right, bottom = bounds_of(node)
+        if right <= left or bottom <= top:
+            continue
+        rows.setdefault(top, []).append(desc)
+        if desc == spec.done_desc:
+            copies[top] = bottom
+    return {top: bottom for top, bottom in copies.items() if len(rows[top]) >= 3}
+
+
 def read_answer(
     root: ET.Element,
     spec: AppSpec,
     exclude_exact: str = "",
 ) -> str:
-    """从树里读出最后一条 AI 回答。
+    """读取界面树中最后一条 AI 回复的正文片段，长文全文以复制结果为准。"""
+    nodes = _answer_nodes(root, spec, exclude_exact, _copy_action_rows(root, spec))
+    return "\n".join(node_text(n) for n in nodes).strip()
+
+
+def _answer_nodes(
+    root: ET.Element, spec: AppSpec, exclude_exact: str, action_rows: dict[int, int],
+) -> list[ET.Element]:
+    """筛选最后一条 AI 回复的正文节点，供文本读取和复制按钮定位共用。
 
     做法：收集该 app 所有长文本 TextView，按 y 坐标排序后拼接。
     用户消息靠右（x 起点大），AI 回答靠左，按 x 起点区分。
@@ -594,6 +660,8 @@ def read_answer(
         if not exclude_exact:
             return False
         s = t.strip()
+        if s == exclude_exact.strip():
+            return True
         if not s:
             return False
         for mark in re.findall(r"【[^】]{1,12}】", exclude_exact):
@@ -601,7 +669,7 @@ def read_answer(
                 return True
         return False
 
-    cands: list[tuple[int, int, int, str]] = []  # (y1, x1, x2, text)
+    cands: list[tuple[int, ET.Element]] = []
     # 用来算"最后一条用户消息"的 y —— 包含被 exclude_exact 剔掉的节点。
     # 因为被剔掉的那条**本身就是一条用户消息**（脚本自己灌进来的），
     # 它的 y 正是"这条之前的都是旧回答"的分界线。
@@ -610,10 +678,17 @@ def read_answer(
 
     # app 随机弹的评价条（结构特征识别），它们的文本不是回答正文
     ui_rows = _ui_prompt_rows(root, spec)
+    message_nodes = _message_text_nodes(root, spec)
+
+    # 阈值按当前窗口宽度计算，横屏或左右分屏时不能用整屏宽度。
+    wx1, _, wx2, _ = window_rect(root, spec)
+    thresh = wx1 + (wx2 - wx1) * 0.35
 
     for n in iter_pkg(root, spec.pkg):
+        if n.get("class") == "android.widget.EditText":
+            continue
         t = node_text(n)
-        if not t or len(t) < spec.min_answer_len:
+        if not t or (len(t) < spec.min_answer_len and n not in message_nodes):
             continue
         if ex_text and ex_text.search(t):
             continue
@@ -623,34 +698,21 @@ def read_answer(
             d = n.get("content-desc") or ""
             if ex_desc.match(d):
                 continue
-        x1, y1, x2, _y2 = bounds_of(n)
-        if ui_rows and (y1 in ui_rows or _y2 in ui_rows):
+        x1, y1, _, y2 = bounds_of(n)
+        if ui_rows and (y1 in ui_rows or y2 in ui_rows):
             continue
-        cands.append((y1, x1, x2, t))
-
-    if not cands:
-        return ""
-
-    # 用户消息：x1 偏右。折行长消息会误判，靠 _is_injected 兜住。
-    # 阈值必须相对**当前 App 窗口**算，不能用整屏宽度 ——
-    # 分屏/横屏下窗口只占屏幕一部分（实测竖屏分屏下半屏 y 从 438 起），
-    # 拿整屏宽度算会把 AI 回答的 x1 也判成"偏右"，整条回答被当用户消息丢掉。
-    wx1, _, wx2, _ = window_rect(root, spec)
-    thresh = wx1 + (wx2 - wx1) * 0.35
-
-    for y1, x1, _x2, t in cands:
+        # ChatGPT 的「来源」是操作行右侧的 TextView，顶边与复制图标不同。
+        # 必须在推断用户消息之前排除，正文中提到「来源」则应正常保留。
+        if any(top <= (y1 + y2) // 2 < bottom for top, bottom in action_rows.items()):
+            continue
         if _is_injected(t) or x1 > thresh:
             user_ys.append(y1)
+        else:
+            cands.append((y1, n))
 
     last_user_y = max(user_ys) if user_ys else -1
-
-    answer_parts = [
-        (y1, t)
-        for (y1, x1, _x2, t) in cands
-        if x1 <= thresh and y1 > last_user_y and not _is_injected(t)
-    ]
-    answer_parts.sort(key=lambda p: p[0])
-    return "".join(t for (_y, t) in answer_parts).strip()
+    cands.sort(key=lambda p: p[0])
+    return [n for y1, n in cands if y1 > last_user_y]
 
 
 def is_done(root: ET.Element, spec: AppSpec, exclude_exact: str = "") -> bool:
@@ -662,9 +724,19 @@ def is_done(root: ET.Element, spec: AppSpec, exclude_exact: str = "") -> bool:
     exclude_exact 必须传：它决定"哪条是最后一条回答"，
     不传的话脚本自己灌的提示词会被当成回答，判停判到旧回答上。
     """
-    if not spec.done_desc:
+    if not spec.done_desc or is_generating(root, spec) or _find_bottom_btn(root, spec) is not None:
         return False
     return find_last_copy_button(root, spec, exclude_exact) is not None
+
+
+def is_generating(root: ET.Element, spec: AppSpec) -> bool:
+    return any(
+        node.get("resource-id") == "chat_stop" or
+        node.get("content-desc") in ("停止生成", "停止回复") or
+        (spec.pkg == CHATGPT.pkg and node.get("class") == "android.view.View"
+         and node.get("content-desc") == "停止")
+        for node in iter_pkg(root, spec.pkg)
+    )
 
 
 def _ui_prompt_rows(root: ET.Element, spec: AppSpec) -> set[int]:
@@ -757,93 +829,29 @@ def find_last_copy_button(
        满足这个条件的操作行才是"最新回答的按钮"。
        评价条用 _ui_prompt_rows 识别（结构特征），不算正文。
     """
-    ex_desc = re.compile(spec.exclude_desc_re) if spec.exclude_desc_re else None
-
-    # --- 1. 收集操作行 ---
-    rows: dict[int, list[str]] = {}
-    for n in iter_pkg(root, spec.pkg):
-        d = (n.get("content-desc") or "").strip()
-        if not d or len(d) > 12:
-            continue
-        _, y1, _, _y2 = bounds_of(n)
-        rows.setdefault(y1, []).append(d)
-    action_rows = {
-        y for y, ds in rows.items() if len(ds) >= 3 and spec.done_desc in ds
-    }
+    action_rows = _copy_action_rows(root, spec)
     if not action_rows:
         return None
 
-    # --- 2. 定位最后一条回答正文的 y 范围 ---
-    # 复用 read_answer 的正文判定，保证"读"和"点"指向同一条回答。
-    answer = read_answer(root, spec, exclude_exact=exclude_exact)
-    if not answer:
-        # 没有正文（空会话 / 刚发出去还没生成）-> 没有按钮可点
+    # 只用正文节点自身的位置。ChatGPT 还会返回边界为零的离屏段落。
+    nodes = _answer_nodes(root, spec, exclude_exact, action_rows)
+    bottoms = [bounds_of(n)[3] for n in nodes if bounds_of(n)[3] > 0]
+    if not bottoms:
         return None
-
-    ans_ys: list[int] = []
-    marks = re.findall(r"【[^】]{1,12}】", exclude_exact) if exclude_exact else []
-    ui_rows = _ui_prompt_rows(root, spec)
-    # 操作行本身的 y（按钮文本不是回答正文，算进去会把自己排除掉）
-    action_node_ys = {
-        bounds_of(n)[1]
-        for n in iter_pkg(root, spec.pkg)
-        if (n.get("content-desc") or "").strip() in (spec.done_desc, "回复优秀", "回复不佳",
-                                                     "朗读", "分享", "更多操作",
-                                                     "喜欢", "不喜欢", "重新生成", "本轮用量")
-    }
-    for n in iter_pkg(root, spec.pkg):
-        t = node_text(n)
-        s = t.strip()
-        if not s:
-            continue
-        # 脚本自己灌的提示词不算这条回答的一部分（只认方括号标记，
-        # 不认子串 —— 真回答可能是提示词里旧记忆的子串）
-        if marks and any(m in s for m in marks):
-            continue
-        x1, y1, x2, y2 = bounds_of(n)
-        # 关键 1：ChatGPT 把整篇回答塞在十几个 bounds=[0,0][0,0] 的不可见
-        # 节点里（实测 13 个）。拿它们算 y 范围会得到乱七八糟的 answer_bottom。
-        if (x1, y1, x2, y2) == (0, 0, 0, 0):
-            continue
-        # 关键 2（实测 2026-12-09 定位到的真凶）：操作行按钮自己的文本
-        # （「复制」len=2，bounds [28,1739][154,1865]）会因为 `s in answer`
-        # 被算成回答片段，answer_bottom 被抬到 1865 > 操作行 y=1739，
-        # 于是 candidates 为空 -> 误判"按钮不在屏幕内" -> 无限滚动。
-        if len(s) < spec.min_answer_len or y1 in action_node_ys:
-            continue
-        # app 随机弹的评价条不算正文（结构特征识别，不靠文本黑名单）
-        if ui_rows and (y1 in ui_rows or y2 in ui_rows):
-            continue
-        # 只认构成这条回答的节点：文本是回答的片段
-        if s in answer:
-            ans_ys.append(y2)
-
-    if not ans_ys:
-        return None
-    answer_bottom = max(ans_ys)
+    answer_bottom = max(bottoms)
 
     # --- 3. 按钮必须在最后一条正文之后 ---
-    candidates = sorted(y for y in action_rows if y >= answer_bottom)
-    if not candidates:
+    editor = _find_input(root, spec)
+    editor_top = bounds_of(editor)[1] if editor is not None else None
+    buttons = [n for n in iter_pkg(root, spec.pkg) if n.get("content-desc") == spec.done_desc
+               and bounds_of(n)[1] in action_rows and bounds_of(n)[1] >= answer_bottom
+               and (editor_top is None or bounds_of(n)[3] <= editor_top)]
+    if not buttons:
         # 最新回答的按钮不在屏幕上（被挤出去了）-> 让调用方去滚
         print(f"  [btn] 最后一条正文底部 y={answer_bottom}，其操作行不在屏幕内")
         return None
 
-    btn_y = candidates[0]  # 紧跟正文的那一行
-    btn = find_by_desc(root, spec.pkg, spec.done_desc)
-    if btn is None:
-        return None
-    _, by1, _, _by2 = bounds_of(btn)
-    if by1 != btn_y:
-        # find_by_desc 返回的是树上第一个匹配，可能不是这一行
-        for n in iter_pkg(root, spec.pkg):
-            if (n.get("content-desc") or "") == spec.done_desc:
-                _, y1, _, _ = bounds_of(n)
-                if y1 == btn_y:
-                    return n
-        return None
-
-    return btn
+    return min(buttons, key=lambda n: bounds_of(n)[1])
 
 
 BOTTOM_BTN_DESCS = ("滚动到底部", "转至底部")
@@ -858,43 +866,63 @@ def _find_bottom_btn(root: ET.Element, spec: AppSpec) -> ET.Element | None:
     return None
 
 
-# 滑动的安全区（实测 2026-12-09 血泪）：
-#   滑动起点离输入框太近会聚焦输入框、弹出软键盘，并往框里乱打字
-#   （实测打出「6.2 即时」），严重时把 app 挤回首页。
-#
-# 2026-12-10 改成**窗口相对**：起点和终点都按当前 App 窗口的比例算，
-# 起点再按输入框的实际顶边收紧。这样竖屏全屏、横屏、分屏都用同一套代码，
-# 换分辨率也不用改。
-SWIPE_MS = 150
-# 起点上限：窗口高度的 62% 处。输入框更靠上时以输入框为准（见 _swipe_down）。
-SWIPE_FROM_FY = 0.62
-# 终点：窗口高度的 12% 处。
-SWIPE_TO_FY = 0.12
-# 起点离输入框顶边至少留这么多个像素（按窗口高度的比例算）。
-# 0.05 实测太近，滑动仍会误触输入框；0.12 留出安全余量。
-SWIPE_INPUT_MARGIN_FY = 0.12
+def _bottom_jump_point(root: ET.Element, spec: AppSpec) -> tuple[int, int] | None:
+    """仅允许 DeepSeek 点击已确认可用的回底按钮。"""
+    # ChatGPT 的箭头常在抓树和实际点击之间淡出。只用它判断尚未到底。
+    if spec.pkg != DEEPSEEK.pkg:
+        return None
+    arrow = _find_bottom_btn(root, spec)
+    editor = _find_input(root, spec)
+    if arrow is None or editor is None or arrow.get("enabled") == "false":
+        return None
+    x, y = center(arrow)
+    wx1, wy1, wx2, wy2 = window_rect(root, spec)
+    if not (wx1 < x < wx2 and wy1 < y < min(wy2, bounds_of(editor)[1])):
+        return None
+    clickable = False
+    for node in iter_pkg(root, spec.pkg):
+        if node.get("clickable") != "true" or node.get("enabled") == "false":
+            continue
+        left, top, right, bottom = bounds_of(node)
+        if left <= x < right and top <= y < bottom:
+            if arrow not in node.iter() and node not in arrow.iter():
+                return None
+            clickable = True
+    return (x, y) if clickable else None
 
 
-def _swipe_down(spec: AppSpec, root: ET.Element) -> None:
-    """往上滑（内容下移 = 往会话末尾看）。只走当前窗口的安全区。"""
-    rect = window_rect(root, spec)
-    x1, y1, x2, y2 = rect
-    h = y2 - y1
-
-    cx = (x1 + x2) // 2
-    y_from = y1 + int(h * SWIPE_FROM_FY)
-    y_to = y1 + int(h * SWIPE_TO_FY)
-
-    # 输入框比默认起点更靠上时，把起点压到输入框上方 —— 否则会误触
+def _message_scroll_points(spec: AppSpec, root: ET.Element) -> tuple[int, int, int] | None:
+    """滚轮落点和短滑终点，仅限当前消息面板内、编辑器上方。"""
     box = _find_input(root, spec)
-    if box is not None:
-        _, by1, _, _ = bounds_of(box)
-        y_from = min(y_from, by1 - int(h * SWIPE_INPUT_MARGIN_FY))
+    if box is None:
+        return None
+    wx1, wy1, wx2, wy2 = window_rect(root, spec)
+    panels = []
+    for n in _message_panels(root, spec):
+        if n.get("scrollable") != "true":
+            continue
+        x1, y1, x2, y2 = bounds_of(n)
+        left, right = max(wx1, x1), min(wx2, x2)
+        top, bottom = max(wy1, y1), min(wy2, y2)
+        if right - left >= (wx2 - wx1) / 2 and bottom > top:
+            panels.append((left, top, right, bottom))
+    if not panels:
+        return None
+    left, top, right, bottom = max(panels, key=lambda p: (p[2] - p[0]) * (p[3] - p[1]))
+    height = min(bottom, bounds_of(box)[1]) - top
+    if height < (bottom - top) * 0.25:
+        return None
+    return (left + right) // 2, top + int(height * 0.60), top + int(height * 0.39)
 
-    # 窗口太矮时保证滑动至少有 25% 高度，否则等于没滑
-    y_from = max(y_from, y_to + int(h * 0.25))
 
-    shell(f"input swipe {cx} {y_from} {cx} {y_to} {SWIPE_MS}")
+def _swipe_down(spec: AppSpec, root: ET.Element) -> bool:
+    """在会话内容区向上滑动。无法确定安全起点时跳过。"""
+    points = _message_scroll_points(spec, root)
+    if points is None:
+        return False
+    cx, y_from, y_to = points
+    shell(f"input swipe {cx} {y_from} {cx} {y_to} 420")
+    return True
 
 
 def _keyboard_shown() -> bool:
@@ -951,84 +979,118 @@ def _visible_fingerprint(root: ET.Element, spec: AppSpec) -> tuple:
     )
 
 
+def _prompt_visible(root: ET.Element, spec: AppSpec, prompt: str) -> bool:
+    """当前问题仍在消息面板时，按钮归属检查能排除它之前的所有旧回答。"""
+    return bool(prompt.strip()) and any(
+        bounds_of(n)[3] > 0 and node_text(n) == prompt.strip()
+        for n in _message_text_nodes(root, spec)
+    )
+
+
+def _visible_body(root: ET.Element, spec: AppSpec) -> set[tuple[str, str]]:
+    """箭头淡出本身不代表内容移动，单独比较可见正文。"""
+    return {(n.get("bounds", ""), node_text(n)[:64]) for n in _message_text_nodes(root, spec)
+            if bounds_of(n)[3] > 0 and node_text(n)}
+
+
 def ensure_copy_visible(
     spec: AppSpec,
     exclude_exact: str = "",
     max_rounds: int = 12,
-    swipes_per_round: int = 3,
-    settle: float = 0.6,
+    swipes_per_round: int = 1,
+    settle: float = 0.0,
 ) -> bool:
-    """确保**最后一条回答**的「复制」按钮可见，返回是否找到。
-
-    全程**只有滑动，零 tap** —— 2026-12-09 实测：点箭头后它会淡出，
-    固定坐标再点下去落点正好是操作行（复制/分享/点赞都在那一行），
-    实测误触了「分享」。滑动是拖动，不会触发任何按钮，所以彻底放弃箭头。
-
-    三条判据，全部来自无障碍树，不截屏：
-
-    1. **按钮可见 = 成功**（主判据）
-       `find_last_copy_button` 已经保证了"操作行在最后一条正文之后"，
-       也就是屏幕上最后一个操作行。它出现就说明滚到位了，直接停。
-
-    2. **箭头在 = 一定没到底**（辅助，可单向使用）
-       早期把"箭头消失"当到底是错的（它会自己淡出，屏幕可能还在中间）。
-       但反过来是可靠的：app 只在没到底时才显示它。
-
-    3. **可见节点指纹连续两轮不变 = 滚不动了 = 到底**（兜底）
-       滑完屏幕内容完全没动，说明已经撞到底。此时按钮还是找不到，
-       属于定位失败，停下来报给上层，不要死滚。
-
-    滑动坐标全部相对当前 App 窗口算（见 _swipe_down），每轮开头收一次软键盘。
-    """
-    def _visible(root: ET.Element) -> bool:
-        return find_last_copy_button(root, spec, exclude_exact) is not None
-
+    """确认最新回复的复制按钮可用。兼容旧参数 swipes_per_round，每次操作后都复查。"""
     root = dump_tree(spec=spec)
-    if _visible(root):
-        print("  [scroll] 最新回答的按钮已可见，无需滚动")
-        return True
+    return _locate_copy_tree(spec, root, exclude_exact, max_rounds, settle=settle) is not None
 
-    last_fp: tuple | None = None
 
-    for r in range(1, max_rounds + 1):
-        # 收键盘必须确认成功。键盘没收起来就滑，起点会落在输入框或键盘上，
-        # 滑动触发点击 -> 往输入框乱打字（实测「6.2 即时」）甚至把 App 挤回首页。
-        # 宁可停下报失败，也不能带着键盘硬滑。
-        if not _dismiss_keyboard():
-            print("  [scroll] 软键盘收不起来，中止滚动（继续滑会误触输入框）")
-            return False
+def _locate_copy_tree(
+    spec: AppSpec, root: ET.Element, exclude_exact: str,
+    max_rounds: int = 12, *, settle: float = 0.0, deadline: float | None = None,
+) -> ET.Element | None:
+    """定位末条回复。每次点击或滚动后都读新树，避免沿用旧窗口坐标。"""
+    def _visible(tree: ET.Element) -> bool:
+        return is_done(tree, spec, exclude_exact)
 
-        # 收键盘会改变布局（输入框上移、可视区变大），必须重抓树再算
-        # 滑动坐标。早期版本用收键盘之前的旧树算，起点落在输入框/软键盘上，
-        # 滑动触发点击往框里乱打字（实测打出「6.2 即时」并把 app 挤回首页）。
-        root = dump_tree(spec=spec)
-        for _ in range(swipes_per_round):
-            _swipe_down(spec, root)
+    def _reread() -> ET.Element:
+        # uiautomator 本身会等窗口空闲，无需每次操作后再固定等 600 ms。
+        if settle > 0:
             time.sleep(settle)
+        if deadline is None:
+            return dump_tree(spec=spec)
+        return _poll_tree(spec, deadline)
 
-        root = dump_tree(spec=spec)
+    mode = "分屏" if SPLIT_MODE else "全屏"
+    if is_generating(root, spec):
+        return None
+    if _visible(root) and (SPLIT_MODE or _prompt_visible(root, spec, exclude_exact)
+                           or _message_scroll_points(spec, root) is None):
+        print("  [scroll] 最新回答的按钮已可见，无需滚动")
+        return root
 
-        # 判据 1：按钮出现 -> 成功
+    if SPLIT_MODE and _keyboard_shown():
+        if not _dismiss_keyboard():
+            print("  [scroll] 无法收起键盘，停止定位")
+            return None
+        root = _reread()
         if _visible(root):
-            print(f"  [scroll] 第 {r} 轮（{swipes_per_round} 次滑动）后按钮出现")
-            return True
+            return root
 
-        # 判据 3：可见内容没变 -> 滚不动了
-        fp = _visible_fingerprint(root, spec)
-        if fp == last_fp:
-            print(f"  [scroll] 第 {r} 轮后可见内容无变化，判定已到底，停止（按钮定位失败）")
-            return False
-        last_fp = fp
+    tried_jump = False
+    tried_large_wheel = False
+    use_wheel = True
+    for _ in range(max_rounds):
+        if is_generating(root, spec) or (deadline is not None and time.monotonic() >= deadline):
+            return None
+        point = None if tried_jump else _bottom_jump_point(root, spec)
+        if point is not None:
+            tried_jump = True
+            tap(*point)
+            root = _reread()
+            if _visible(root):
+                print(f"  [scroll] {mode}原生按钮一次直达最新回复")
+                return root
+            if is_generating(root, spec):
+                return None
 
-        # 判据 2：箭头在 -> 明确没到底，继续
-        arrow = _find_bottom_btn(root, spec)
-        print(
-            f"  [scroll] 第 {r} 轮后仍无按钮，"
-            f"箭头{'在（确认没到底）' if arrow is not None else '不在'}，继续"
-        )
-
-    print(f"  [scroll] {max_rounds} 轮后仍看不到最新回答的按钮")
-    return False
+        # ChatGPT 直接滚动。DeepSeek 的回底按钮不可用或未到位时也走此路径。
+        points = _message_scroll_points(spec, root)
+        if points is None:
+            print(f"  [scroll] {mode}消息区不可见，停止定位")
+            return None
+        before = _visible_fingerprint(root, spec)
+        # 全屏 ChatGPT 的箭头会淡出。只用它确认远离末尾，不点击箭头。
+        large = (not SPLIT_MODE and spec.pkg == CHATGPT.pkg and not tried_large_wheel
+                 and use_wheel and _find_bottom_btn(root, spec) is not None)
+        if large:
+            tried_large_wheel = True
+            old_body = _visible_body(root, spec)
+        if use_wheel:
+            x, y, _end = points
+            shell(f"input mouse scroll {x} {y} --axis VSCROLL,{-960 if large else -48}")
+        else:
+            _swipe_down(spec, root)
+        root = _reread()
+        if is_generating(root, spec):
+            return None
+        if large:
+            # 新树中正文确实移动、箭头消失且最后一条操作行可用才提前返回。
+            if old_body and old_body != _visible_body(root, spec) and _visible(root):
+                print("  [scroll] 全屏滚轮一次到达最新回复")
+                return root
+            continue  # 证据不足或设备忽略大步进，回到原来的小步滚轮。
+        stationary = _visible_fingerprint(root, spec) == before
+        if _visible(root) and (SPLIT_MODE or stationary):
+            method = "滚轮" if use_wheel else "短滑"
+            print(f"  [scroll] {mode}{method}已定位最新回复的复制按钮")
+            return root
+        if stationary:
+            if not use_wheel:
+                break
+            use_wheel = False
+    print(f"  [scroll] {mode}未找到最新回复的复制按钮")
+    return None
 
 
 def wait_done(
@@ -1037,51 +1099,66 @@ def wait_done(
     poll: float = 2.0,
     exclude_exact: str = "",
 ) -> bool:
-    """轮询等生成结束。返回是否成功等到。
+    """等到最新回复生成完毕。"""
+    return _wait_done_tree(spec, timeout, poll, exclude_exact) is not None
 
-    双判据：
-      1. button: done_desc 按钮出现 —— 最准
-      2. stable: 回答文本连续 stable_polls 次不变 —— 兜底
 
-    按钮不可见时才滚（ensure_copy_visible），按钮一出现就不再滑。
-    旧实现每轮无条件滚到底，而且 wait_done 和 copy_answer 各滚一遍。
+def _poll_tree(spec: AppSpec, deadline: float) -> ET.Element:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ET.Element("hierarchy")
+    # 外层轮询会重试。流式输出造成抓取失败时无需嵌套多次等待。
+    return dump_tree(timeout=min(120, remaining), retries=0, spec=spec)
 
-    exclude_exact 必须传：is_done / ensure_copy_visible / read_answer 三处
-    都要用它判断"哪条是最后一条回答"，漏传任何一处都会出现
-    "读到的是 A、点的是 B 的按钮"（2026-12-09 实测踩过）。
-    """
-    t0 = time.time()
-    last_len = -1
+
+def poll_trees(spec: AppSpec, deadline: float, poll: float):
+    """poll 是相邻两次抓取开始的最短间隔，抓取和处理本身的耗时计入间隔。"""
+    while (start := time.monotonic()) < deadline:
+        tree = _poll_tree(spec, deadline)
+        if time.monotonic() >= deadline:
+            return
+        yield tree
+        delay = min(deadline, start + poll) - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+def _wait_done_tree(spec: AppSpec, timeout: float, poll: float, exclude_exact: str) -> ET.Element | None:
+    deadline = time.monotonic() + timeout
+    previous = ""
     stable = 0
     scrolled = False
 
-    while time.time() - t0 < timeout:
-        root = dump_tree(spec=spec)
+    for root in poll_trees(spec, deadline, poll):
+        if not len(root) or is_generating(root, spec):
+            previous, stable = "", 0
+            scrolled = False
+            continue
 
-        # 按钮已经在屏幕里 -> 直接判停，不滑
-        if spec.done_mode == "button" and is_done(root, spec, exclude_exact):
-            return True
-
-        # 按钮不在屏幕里 -> 滑，一出现就停（ensure_copy_visible 内部会再判一次）
-        if spec.done_mode == "button" and not scrolled:
+        has_messages = next(_message_panels(root, spec), None) is not None
+        cur = read_answer(root, spec, exclude_exact=exclude_exact) if has_messages else ""
+        if spec.done_mode == "button" and (is_done(root, spec, exclude_exact) or
+                (not scrolled and (cur or _find_bottom_btn(root, spec) is not None))):
             scrolled = True
-            if ensure_copy_visible(spec, exclude_exact):
-                return True
-            root = dump_tree(spec=spec)
+            ready = _locate_copy_tree(spec, root, exclude_exact, deadline=deadline)
+            if ready is not None:
+                return ready
+            previous, stable = "", 0
+            continue
 
-        cur = len(read_answer(root, spec, exclude_exact=exclude_exact))
-        if cur > 0 and cur == last_len:
+        if cur and cur == previous:
             stable += 1
             if stable >= spec.stable_polls:
-                print(f"  [wait] 文本稳定 {spec.stable_polls} 次（{cur} 字），判定完成")
-                return True
+                print(f"  [wait] 文本稳定 {spec.stable_polls} 次（{len(cur)} 字）")
+                if spec.done_mode != "button":
+                    return root
+                scrolled = False
+                stable = 0
         else:
             stable = 0
-        last_len = cur
+        previous = cur
 
-        time.sleep(poll)
-
-    return False
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -1107,6 +1184,19 @@ def find_node(root: ET.Element, pkg: str, key: str, mode: str) -> ET.Element | N
     return None
 
 
+def _sidebar_new_chat(root: ET.Element, pkg: str) -> ET.Element | None:
+    """ChatGPT 的「新建」在搜索或设置旁边，列表里也可能有同名会话。"""
+    rows = [bounds_of(n) for n in iter_pkg(root, pkg) if n.get("content-desc") in ("搜索", "设置")]
+    for n in iter_pkg(root, pkg):
+        if n.get("text") != "新建":
+            continue
+        x1, y1, x2, y2 = bounds_of(n)
+        if x1 < x2 and y1 < y2 and any(x2 <= left and top <= (y1 + y2) // 2 < bottom
+                                      for left, top, _, bottom in rows):
+            return n
+    return None
+
+
 def new_chat(spec: AppSpec) -> bool:
     """新建一个空对话。
 
@@ -1115,14 +1205,33 @@ def new_chat(spec: AppSpec) -> bool:
       - ChatGPT:  先点「导航菜单」开侧边栏，再点底部「新建」
     """
     print(f"  [new] {spec.name} 新建对话")
+    root = None
     for key, mode in spec.new_chat_steps:
-        root = dump_tree(spec=spec)
-        node = find_node(root, spec.pkg, key, mode)
+        if root is None:
+            root = dump_tree(spec=spec)
+        if key == "导航菜单" and _sidebar_new_chat(root, spec.pkg) is not None:
+            # 手动查看历史后侧边栏可能已展开，直接用这棵树做下一步。
+            continue
+        if key == "开启新对话":
+            close = find_by_desc(root, spec.pkg, "关闭侧边栏")
+            if close is not None:
+                tap(*center(close))
+                time.sleep(0.6)
+                root = dump_tree(spec=spec)
+        node = _sidebar_new_chat(root, spec.pkg) if key == "新建" else find_node(root, spec.pkg, key, mode)
+        if node is None and key == "导航菜单":
+            # ChatGPT 的临时聊天页以「关闭」取代导航入口，先返回主界面。
+            close = find_by_desc(root, spec.pkg, "关闭")
+            if close is not None and _find_input(root, spec) is not None:
+                tap(*center(close))
+                time.sleep(1.0)
+                node = find_node(dump_tree(spec=spec), spec.pkg, key, mode)
         if node is None:
             print(f"  [new] FAIL: 找不到 {key!r} ({mode})")
             return False
         x, y = center(node)
         tap(x, y)
+        root = None
         time.sleep(2.0)
     print(f"  [new] OK")
     return True
@@ -1134,27 +1243,38 @@ def copy_answer(spec: AppSpec, exclude_exact: str = "") -> bool:
     剪贴板存的是全文，不依赖屏幕渲染范围，所以不需要滚动拼接，
     也不会被树文本截断影响。
 
-    但**按钮本身**得在屏幕里才点得到，所以先确保可见。
-    按钮已经在屏幕里就一次都不滑（ensure_copy_visible 内部先查再滑）。
+    全屏和分屏都确认最新回复的操作行后再复制。
 
     exclude_exact 必须传：它决定"哪条是最后一条回答"，
     不传的话脚本自己灌的提示词会被当成回答，点到错误的按钮（踩过）。
     """
-    if not ensure_copy_visible(spec, exclude_exact):
-        print(f"  [copy] FAIL: 找不到 {spec.name} 最新回答的「{spec.done_desc}」")
-        return False
+    return _copy_reply_preview(spec, exclude_exact) is not None
 
-    root = dump_tree(spec=spec)
+
+def _copy_reply_preview(spec: AppSpec, exclude_exact: str, root: ET.Element | None = None) -> str | None:
+    """复制回答，同时保留操作行附近的正文供粘贴后核对。"""
+    if root is None or find_last_copy_button(root, spec, exclude_exact) is None:
+        root = _locate_copy_tree(spec, dump_tree(spec=spec), exclude_exact)
+    if root is None:
+        print(f"  [copy] FAIL: 找不到 {spec.name} 最新回答的「{spec.done_desc}」")
+        return None
+
     btn = find_last_copy_button(root, spec, exclude_exact)
     if btn is None:
         print("  [copy] FAIL: 按钮在确认后消失了")
-        return False
+        return None
 
+    nodes = _answer_nodes(root, spec, exclude_exact, _copy_action_rows(root, spec))
+    button_top = bounds_of(btn)[1]
+    visible = [node_text(n) for n in nodes if 0 < bounds_of(n)[3] <= button_top]
+    if not visible:
+        return None
+    preview = max(visible, key=len)
     x, y = center(btn)
     tap(x, y)
     time.sleep(1.0)
-    print(f"  [copy] OK: {spec.name} 回答已进剪贴板")
-    return True
+    print(f"  [copy] 已点 {spec.name} 的复制按钮，等待粘贴校验")
+    return preview
 
 
 def _find_input(root: ET.Element, spec: AppSpec) -> ET.Element | None:
@@ -1183,7 +1303,18 @@ def _find_input(root: ET.Element, spec: AppSpec) -> ET.Element | None:
     return None
 
 
-def paste_to(spec: AppSpec) -> bool:
+def _empty_editor(root: ET.Element, spec: AppSpec) -> bool:
+    """DeepSeek 聚焦后的空框会把「发消息」同时填进 text 和 hint。"""
+    box = _find_input(root, spec)
+    if box is None or find_by_desc_re(root, spec.pkg, spec.send_desc_re) is not None:
+        return False
+    if box.get("class") != "android.widget.EditText":
+        return True
+    text = box.get("text", "").strip()
+    return not text or text == box.get("hint")
+
+
+def paste_to(spec: AppSpec, replace: bool = False) -> bool:
     """把剪贴板内容粘进 spec 的输入框（不发送）。
 
     用 keyevent 279 系统级粘贴，不需要切输入法。
@@ -1196,18 +1327,22 @@ def paste_to(spec: AppSpec) -> bool:
     if box is None:
         print(f"  [paste] FAIL: 找不到 {spec.name} 的输入框")
         return False
+    if not replace and not _empty_editor(root, spec):
+        print(f"  [paste] {spec.name} 有未发送的草稿，保留原文并中止")
+        return False
 
-    x, y = center(box)
-    tap(x, y)
+    tap(*center(box))
     time.sleep(1.2)
 
+    if replace:
+        shell("input keycombination KEYCODE_CTRL_LEFT KEYCODE_A")
     shell(f"input keyevent {KEYCODE_PASTE}")
     time.sleep(1.8)
     print(f"  [paste] OK: 已粘贴到 {spec.name}")
     return True
 
 
-def seed_to(spec: AppSpec, text: str) -> bool:
+def seed_to(spec: AppSpec, text: str, *, require_empty: bool = False) -> bool:
     """把种子文本（主题）灌进输入框（不发送）。
 
     adb 在 Android 16 上读写剪贴板都不通（cmd clipboard 被 vivo 阉掉），
@@ -1215,14 +1350,17 @@ def seed_to(spec: AppSpec, text: str) -> bool:
     实测 2026-12-09：DeepSeek 和 ChatGPT 都能正常灌入中文。
     """
     print(f"  [seed] -> {spec.name}: {text[:30]}")
+    previous_ime = shell("settings get secure default_input_method").strip()
     set_ime(ADB_IME)
     time.sleep(0.8)
     try:
-        # 不滚动：种子总是发在新会话里，界面本来就是空的
         root = dump_tree(spec=spec)
         box = _find_input(root, spec)
         if box is None:
             print(f"  [seed] FAIL: 找不到 {spec.name} 的输入框")
+            return False
+        if require_empty and not _empty_editor(root, spec):
+            print(f"  [seed] {spec.name} 有未发送的草稿，保留原文并中止")
             return False
         x, y = center(box)
         tap(x, y)
@@ -1234,17 +1372,19 @@ def seed_to(spec: AppSpec, text: str) -> bool:
         print(f"  [seed] OK")
         return True
     finally:
-        set_ime(SOGOU_IME)
+        if previous_ime and previous_ime != "null":
+            set_ime(previous_ime)
         time.sleep(0.5)
 
 
-def send(spec: AppSpec) -> bool:
+def send(spec: AppSpec, root: ET.Element | None = None) -> bool:
     """点发送按钮。
 
     不滚动：send 总是紧跟在 seed_to / paste_to 之后，
     那时输入框和发送按钮都在屏幕底部。
     """
-    root = dump_tree(spec=spec)
+    if root is None:
+        root = dump_tree(spec=spec)
     btn = find_by_desc_re(root, spec.pkg, spec.send_desc_re)
     if btn is None:
         print(f"  [send] FAIL: 找不到发送按钮 (re={spec.send_desc_re})")
@@ -1284,25 +1424,117 @@ def relay(src: AppSpec, dst: AppSpec, exclude_exact: str = "") -> bool:
     exclude_exact 用来告诉 copy_answer 哪条文本是脚本自己灌的，
     别把它当成最新回答（否则会点到它下面那条旧回答的按钮）。
     """
-    if not verify_in_chat(src):
-        print(f"  [relay] {src.name} 不在对话界面，中止")
+    staged = _stage_reply(src, dst, exclude_exact)
+    return staged is not None and send(dst, staged[1])
+
+
+def _stage_reply(src: AppSpec, dst: AppSpec, exclude_exact: str,
+                 ready: ET.Element | None = None) -> tuple[str, ET.Element] | None:
+    """从目标编辑框校验并取回源回复全文。是否发送由主循环决定。"""
+    for attempt in range(2):
+        if attempt:
+            launch(src.pkg)
+        preview = _copy_reply_preview(src, exclude_exact, ready if not attempt else None)
+        if not preview:
+            return None
+        if dst is not src:
+            launch(dst.pkg)
+        if not paste_to(dst, replace=bool(attempt)):
+            return None
+        root = dump_tree(spec=dst)
+        editor = find_edittext(root, dst.pkg)
+        if editor is None:
+            print(f"  [relay] 未读取到 {dst.name} 编辑框，未发送")
+            continue
+        pasted = editor.get("text", "").strip()
+        if _matches_reply(pasted, preview):
+            print(f"  [relay] 正文校验通过（{len(pasted)} 字）")
+            return pasted, root
+        print("  [relay] 粘贴内容与源回复不符，未发送")
+    return None
+
+
+def _discard_reply(spec: AppSpec, root: ET.Element) -> bool:
+    """只清空刚粘贴并验证过的草稿。检查结果，避免日后误发最后一句。"""
+    editor = find_edittext(root, spec.pkg)
+    if editor is None or not editor.get("text"):
         return False
-    if not copy_answer(src, exclude_exact):
+    if editor.get("focused") != "true":
+        tap(*center(editor))
+    shell("input keycombination KEYCODE_CTRL_LEFT KEYCODE_A && input keyevent KEYCODE_DEL")
+    return _empty_editor(dump_tree(spec=spec), spec)
+
+
+def _read_reply(src: AppSpec, dst: AppSpec, ready: ET.Element, last_injected: str,
+                closing: Convergence, remaining: int) -> tuple[str, ET.Element | None] | None:
+    """返回回复全文和可复用的对端草稿。可能结束时对端始终不动。"""
+    visible = read_answer(ready, src, last_injected)
+    if not closing.needs_local_read(visible, remaining):
+        return _stage_reply(src, dst, last_injected, ready)
+    if closing.complete_on_screen(src.name.lower(), visible):
+        print(f"  [end] 从 {src.name} 直接读取完整收尾回复，无需复制")
+        return visible, None
+    print(f"  [end] 在 {src.name} 本端核对全文，不切换 App")
+    staged = _stage_reply(src, src, last_injected, ready)
+    if staged is None:
+        return None
+    text, draft = staged
+    if not _discard_reply(src, draft):
+        print(f"  [end] 未能确认 {src.name} 本端草稿已清空，中止")
+        return None
+    return text, None
+
+
+def _send_public_text(spec: AppSpec, text: str, root: ET.Element | None) -> bool:
+    """从本端读取时需要切换 App。若已有对端草稿，能复用就直接发送。"""
+    if not text.strip():
         return False
-    launch(dst.pkg)
-    if not paste_to(dst):
+    if root is None:
+        launch(spec.pkg)
+    editor = find_edittext(root, spec.pkg) if root is not None else None
+    if editor is None or editor.get("text", "").strip() != text:
+        if not seed_to(spec, text, require_empty=root is None):
+            return False
+        root = dump_tree(spec=spec)
+        editor = find_edittext(root, spec.pkg)
+        if editor is None or editor.get("text", "").strip() != text:
+            print("  [relay] 重写后的草稿与待发送正文不一致，未发送")
+            return False
+    return send(spec, root)
+
+
+def _matches_reply(pasted: str, preview: str) -> bool:
+    # App 可能把 Markdown 以纯文本呈现，复制时又带上标记。
+    if not pasted or not preview:
         return False
-    return send(dst)
+    if "\ufffc" not in preview and preview in pasted:
+        return True
+    formatting = r"[\s*_`~#>]+"
+    # ChatGPT 界面树用 U+FFFC 表示内嵌引用，复制后变成来源名称。
+    # 仅在占位符处允许插入内容，引用前后的每个正文片段都要按顺序匹配。
+    parts = re.sub(formatting, "", preview).split("\ufffc")
+    content = re.sub(formatting, "", pasted)
+    offset = 0
+    for part in parts:
+        if not part:
+            continue
+        pos = content.find(part, offset)
+        if pos < 0:
+            return False
+        offset = pos + len(part)
+    return offset > 0
 
 
 def set_ime(ime: str) -> None:
-    shell(f"ime set {ime}")
+    shell(f"ime set {shlex.quote(ime)}")
 
 
 def type_text(text: str) -> None:
     """用 ADBKeyboard 灌文本。base64 方式，Android 8+ 唯一可用路径。"""
-    b64 = base64.b64encode(text.encode("utf-8")).decode()
-    shell(f"am broadcast -a ADB_INPUT_B64 --es msg {b64}")
+    # 清除收尾标记后的长文也可能要重写。按字符分块，避开 Windows 命令行长度限制。
+    for start in range(0, len(text), 4000):
+        b64 = base64.b64encode(text[start:start + 4000].encode("utf-8")).decode()
+        shell(f"am broadcast -a ADB_INPUT_B64 --es msg {b64}")
 
 
 def clear_text() -> None:
@@ -1317,6 +1549,7 @@ def send_to(spec: AppSpec, text: str) -> bool:
     print(f"  [send] -> {spec.name}")
 
     # 1. 切到 ADBKeyboard
+    previous_ime = shell("settings get secure default_input_method").strip()
     set_ime(ADB_IME)
     time.sleep(0.8)
 
@@ -1354,7 +1587,8 @@ def send_to(spec: AppSpec, text: str) -> bool:
         return True
     finally:
         # 5. 无论如何恢复输入法
-        set_ime("com.sohu.inputmethod.sogou.vivo/.SogouIME")
+        if previous_ime and previous_ime != "null":
+            set_ime(previous_ime)
 
 
 # --------------------------------------------------------------------------
@@ -1369,9 +1603,11 @@ def run(
     max_rounds: int = 5,
     use_memory: bool = True,
     use_split: bool = True,
-) -> None:
+    wait_timeout: float = 180.0,
+    auto_converge: bool = True,
+) -> bool:
     print(f"主题: {topic}")
-    print(f"发起方: {starter.name}  轮数上限: {max_rounds}  记忆: {use_memory}\n")
+    print(f"发起方: {starter.name}  轮数上限: {max_rounds}  记忆: {use_memory}  自动收尾: {auto_converge}\n")
 
     # 录制给前端看。失败不影响对话 —— runs 内部吞掉所有异常。
     import runs as _runs
@@ -1381,29 +1617,46 @@ def run(
         "deepseek" if starter is DEEPSEEK else "chatgpt",
         max_rounds,
         use_memory,
+        auto_converge,
     )
     _runs.add_message(rec, "user", topic, 0)
+
+    status = "failed"
+    try:
+        ok = _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_split, wait_timeout,
+                               auto_converge)
+        if ok:
+            status = "done"
+        return ok
+    finally:
+        _runs.finish(rec, status)
+
+
+def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_split, wait_timeout,
+                      auto_converge=True) -> bool:
+    import runs as _runs
 
     # 0. 唤醒解锁 + 竖屏分屏（失败就退回全屏模式，不影响主流程）
     if not wake_and_unlock():
         print("手机未解锁，退出")
-        _runs.finish(rec, "failed")
-        return
+        return False
 
     if use_split:
         if not enter_split_screen(starter, other):
             print("  [split] 分屏失败，改用全屏模式继续")
+            exit_all_split()
             set_landscape(False)
         else:
             print("  [split] 竖屏分屏就绪\n")
+    else:
+        exit_all_split()
 
     # 1. 两个 app 都开新对话
     for spec in (starter, other):
         launch(spec.pkg)
         if not new_chat(spec):
             print("新建对话失败，退出")
-            _runs.finish(rec, "failed")
-            return
+            return False
 
     # 2. 种子：把主题（+记忆）发给发起方
     #    主题不是剪贴板来的，走 base64 广播；后续轮次才走复制/粘贴
@@ -1420,68 +1673,82 @@ def run(
         except ImportError:
             print("  [mem] memory.py 不存在，跳过记忆注入")
 
+    closing = Convergence(enabled=auto_converge, use_memory=use_memory)
+    rules = closing.instructions(starter.name.lower(), first=True, last=max_rounds <= 2)
+    if rules:
+        seed_text += "\n\n" + rules
+
     launch(starter.pkg)
-    if not seed_to(starter, seed_text):
+    if not seed_to(starter, seed_text, require_empty=True):
         print("种子灌入失败，退出")
-        _runs.finish(rec, "failed")
-        return
+        return False
     if not send(starter):
         print("种子发送失败，退出")
-        _runs.finish(rec, "failed")
-        return
+        return False
 
     a, b = starter, other
-    # 第 1 轮 a 收到的是 seed_text，它带【标记】，_is_injected 认得，
-    # 所以定位最准，必须传。
-    # 第 2 轮起 a 收到的是上一轮 b 的回答（走剪贴板粘贴），文本里没有
-    # 脚本自己的标记，_is_injected 认不出，只能退回几何判据（用户消息
-    # x1 偏右）。实测够用，但这是已知的不精确点 —— 见 read_answer 注释。
+    # 剔除发给当前 App 的上一条消息，以免把用户输入录为回答。
     last_injected = seed_text
+    summaries: dict[str, str] = {}
 
     for r in range(1, max_rounds + 1):
         print(f"\n===== 第 {r}/{max_rounds} 轮 =====")
 
         print(f"  [wait] 等 {a.name} 生成完...")
-        if not wait_done(a, exclude_exact=last_injected):
+        ready = _wait_done_tree(a, wait_timeout, 2.0, last_injected)
+        if ready is None:
             print(f"  [wait] TIMEOUT: {a.name} 超时未完成，中止")
-            _runs.finish(rec, "failed")
-            return
+            return False
 
-        # 录一条发言。必须在 relay 之前读 —— relay 会切到另一个 App，
-        # 切走之后 a 的树就抓不到了。
-        # 读不到也不影响对话，只丢这一条的显示。
-        try:
-            ans = read_answer(dump_tree(spec=a), a, exclude_exact=last_injected)
-            _runs.add_message(
-                rec, "deepseek" if a is DEEPSEEK else "chatgpt", ans, r
-            )
-        except Exception as e:  # noqa: BLE001 - 录制绝不能挡住对话
-            print(f"  [run] WARN: 录制第 {r} 轮失败（{e}）")
-
-        if not relay(a, b, exclude_exact=last_injected):
+        staged = _read_reply(a, b, ready, last_injected, closing, max_rounds - r)
+        if staged is None:
             print("  [relay] 失败，中止")
-            _runs.finish(rec, "failed")
-            return
+            return False
 
+        pasted, editor_tree = staged
+        speaker = a.name.lower()
+        proposed_by = closing.pending
+        decision = closing.assess(speaker, pasted, read_answer(ready, a, last_injected))
+        if not decision.text.strip() or (use_memory and contains_notes(decision.text)):
+            print("  [relay] 记忆和正文未能安全分离，未发送")
+            if editor_tree is not None:
+                _discard_reply(b, editor_tree)
+            return False
+        # 否决时即使刚好到达轮数上限，也不能把被否决的方案存成结论。
+        if proposed_by and not decision.converged:
+            summaries[proposed_by] = ""
+        summaries[speaker] = decision.summary
+        reason = "converged" if decision.converged else "max_rounds" if r == max_rounds else ""
+        if reason:
+            # 收尾和末轮只在发言端读取，没有对端草稿，也不再切 App。
+            _runs.add_message(rec, speaker, decision.text, r,
+                              suggests_end=decision.suggests_end, end_reason=reason)
+            if decision.converged:
+                print(f"  [end] 双方均建议结束，对话已收敛。第 {r} 轮结束，不再转发。")
+            else:
+                print(f"  [end] 已达到 {max_rounds} 轮上限，不再转发。")
+            break
+
+        if decision.suggests_end:
+            print(f"  [end] {a.name} 建议收尾，等待 {b.name} 独立判断")
+        last_injected = closing.next_prompt(b.name.lower(), topic, decision, r + 1, max_rounds)
+        if not _send_public_text(b, last_injected, editor_tree):
+            return False
+        _runs.add_message(rec, speaker, decision.text, r, suggests_end=decision.suggests_end)
         a, b = b, a  # 交换角色
-        last_injected = ""  # 后续轮次靠几何判据
 
-    print(f"\n完成 {max_rounds} 轮，停止。")
-    _runs.finish(rec, "done")
-
-    # 3. 增量更新记忆（借鉴 opencode 的增量压缩：不重摘，只补充）
+    # 3. 用最后两次发言中附带的事实更新记忆，不再向手机补发抽取请求。
     if use_memory:
         try:
             import memory as _mem
 
-            for spec in (starter, other):
-                key = "deepseek" if spec is DEEPSEEK else "chatgpt"
-                launch(spec.pkg)
-                _mem.update_after_run(spec, key)
-
-            _mem.refresh_shared()
+            rec["memory_updates"] = {key: _mem.update_from_summary(key, summary)
+                                     for key, summary in summaries.items()}
+            if any(rec["memory_updates"].values()):
+                _mem.refresh_shared()
         except ImportError:
             print("  [mem] memory.py 不存在，跳过记忆更新")
+    return True
 
 
 def main() -> None:
@@ -1489,31 +1756,43 @@ def main() -> None:
 
     cfg = _config.load()
 
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 and not cfg.get("topic"):
         print(__doc__)
-        print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory] [no-split]")
+        print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory] [no-split] [no-converge]")
         print("     （都不传就用 config.json 里的配置）")
         return
 
     # 命令行参数优先，没传的项退回 config.json。
-    topic = sys.argv[1] or cfg.get("topic") or ""
+    topic = (sys.argv[1] if len(sys.argv) > 1 else "") or cfg.get("topic") or ""
     if not topic:
         print("没有主题。传一个，或在 config.json 里填 topic。")
         return
 
-    rounds = int(sys.argv[2]) if len(sys.argv) > 2 else int(cfg.get("max_rounds", 5))
-    who = (
-        sys.argv[3].lower()
-        if len(sys.argv) > 3
-        else str(cfg.get("starter", "deepseek")).lower()
-    )
-    flags = sys.argv[4:]
-    use_mem = "no-memory" not in flags and bool(cfg.get("use_memory", True))
-    use_split = "no-split" not in flags and bool(cfg.get("use_split", True))
+    rounds, who = cfg["max_rounds"], cfg["starter"]
+    use_mem, use_split = cfg["use_memory"], cfg["use_split"]
+    auto_converge = cfg["auto_converge"]
+    for arg in sys.argv[2:]:
+        if arg in ("memory", "no-memory"):
+            use_mem = arg == "memory"
+        elif arg in ("split", "no-split"):
+            use_split = arg == "split"
+        elif arg in ("converge", "no-converge"):
+            auto_converge = arg == "converge"
+        elif arg.lower() in ("chatgpt", "deepseek"):
+            who = arg.lower()
+        elif arg.isdecimal():
+            rounds = int(arg)
+        else:
+            sys.exit(f"无法识别参数 {arg!r}")
     starter = DEEPSEEK if who == "deepseek" else CHATGPT
     other = CHATGPT if who == "deepseek" else DEEPSEEK
-    run(topic, starter, other, rounds, use_mem, use_split)
+    if rounds < 1 or who not in ("deepseek", "chatgpt"):
+        sys.exit("轮数必须为正整数，发起方必须为 deepseek 或 chatgpt")
+    if not run(topic, starter, other, rounds, use_mem, use_split, cfg["wait_timeout"], auto_converge):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
+    # memory.py 也会 import duel，两个入口应共享同一份分屏状态。
+    sys.modules["duel"] = sys.modules[__name__]
     main()
