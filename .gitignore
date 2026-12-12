@@ -4,12 +4,13 @@ __pycache__/
 # 调试期抓的树和截图，不参与运行
 _archive/
 
-# ADBKeyboard.apk 是灌中文必需的，保留在仓库里
+# 手机 ADB 模式输入中文需要 ADBKeyboard.apk，保留在仓库里
 
 # 记忆是运行时产物：两个 AI 聊出来的真实事实，不进版本库。
 # 想看格式参考 memory.example/（结构完全一致，内容是占位示例）。
-# 首次运行 `python memory.py extract` 或跑一轮 duel.py 后自动生成。
+# 初始化记忆或完成带有效总结的对话后自动生成。
 memory/
+/memory.json
 
 # memory.example/ 是刻意提交的示例，不要忽略
 !memory.example/
@@ -25,9 +26,15 @@ _shot_*.png
 .playwright-cli/
 output/playwright/
 
+# PC 网页模式的独立 Chrome 用户目录和可选依赖
+/.bffd-browser/
+/.bffd-gemini/
+/browser/node_modules/
+config.json.tmp
+
 # 立绘原图（从萌娘百科下的，版权归原作者，不进版本库）
 web/assets/whale.png
 web/assets/dragon.jpg
 
-# make_assets.py 生成但前端不用的缩略图
+# 旧版素材脚本生成的缩略图
 web/assets/*_thumb.png

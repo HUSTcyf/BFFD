@@ -1,0 +1,611 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { contextFor } from './fixtures.mjs';
+
+const home = 'http://127.0.0.1:8765';
+const question = '时光银行只收休息日，两位柜员把星期三存了进去，怎么取出半个周末？';
+
+const ready = {status:'ready', message:'已就绪'};
+const withDraft = {deepseek:ready, chatgpt:{status:'draft',message:'输入框有未发送的文字'}};
+
+async function panel(t, {runs=[], job={running:false}, config={}, sites={}, connected=false, sync, check} = {}) {
+  const ctx = await contextFor(t, {width:1366,height:768});
+  const state = {
+    config:{mode:'browser', max_rounds:5, starter:'deepseek', use_memory:true, auto_converge:true,
+      gemini_search:true, gemini_review:false,...config},
+    job, browser:{window_open:connected,sites:{...sites}}, gemini:{}, memory:{}, runs
+  };
+  const choices = {deepseek:[{id:'a1',category:'事件',text:'把一颗星星寄存在当铺。'}],
+    chatgpt:[{id:'b1',category:'设定',text:'擅长给流星开迟到证明。'}]};
+  const posts = [], errors = [];
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(5000);
+  page.on('pageerror', e => errors.push(e.message));
+  t.after(() => assert.deepEqual(errors, []));
+  await page.route('**/*', async route => {
+    const req = route.request(), {origin, pathname} = new URL(req.url());
+    if (origin !== home) return route.abort();
+    if (pathname === '/api/state') return route.fulfill({json:state});
+    if (req.method() === 'POST') {
+      const body = req.postDataJSON();
+      posts.push([pathname, body]);
+      if (pathname === '/api/config') {
+        Object.assign(state.config, body);
+        return route.fulfill({json:{ok:true, config:state.config}});
+      }
+      if (pathname === '/api/browser/check' && check) {
+        await check(state);
+        return route.fulfill({json:{ok:true, sites:state.browser.sites}});
+      }
+      if (['/api/browser/close','/api/browser/login'].includes(pathname)) {
+        state.browser = {window_open:pathname.endsWith('/login'), sites:{}};
+        return route.fulfill({json:{ok:true}});
+      }
+      if (pathname === '/api/gemini/preview') return route.fulfill({json:{choices}});
+      if (pathname === '/api/gemini/topics') return route.fulfill({json:{topics:[question], sources:[]}});
+      if (pathname === '/api/start') return route.fulfill({json:{ok:true}});
+      if (pathname === '/api/runs/delete') {
+        const i = state.runs.findIndex(r=>r.id===body.id && r.revision===body.revision);
+        if (i < 0) return route.fulfill({status:409,json:{ok:false,error:'记录已更新，请重新确认'}});
+        state.runs.splice(i,1);
+        if (state.job.record_id===body.id) state.job={running:false};
+        return route.fulfill({json:{ok:true}});
+      }
+      if (pathname === '/api/runs/sync') {
+        const result = sync ? await sync(state,body) : {ok:true,recovered:null};
+        return route.fulfill({status:result.ok ? 200 : 400,json:result});
+      }
+      if (pathname === '/api/resume') {
+        state.job = {running:true,mode:'browser',record_id:body.id,elapsed:0,log:['核对官网']};
+        return route.fulfill({json:{ok:true,record_id:body.id}});
+      }
+      return route.abort();
+    }
+    if (!/^\/(?:app\.js|style\.css|assets\/[a-z_]+\.png)?$/.test(pathname)) return route.abort();
+    const file = pathname.slice(1) || 'index.html';
+    return route.fulfill({path:fileURLToPath(new URL('../../web/' + file, import.meta.url))});
+  });
+  await page.goto(home);
+  const el = selector => page.locator(selector);
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  async function expectText(expected) {
+    for (const [id,value] of Object.entries(expected))
+      assert.equal(await el('#' + id).textContent(),value,id);
+  }
+  return {page,el,state,posts,expectText,requests:path=>posts.filter(([url])=>url===path).map(([,body])=>body)};
+}
+
+function pending() {
+  let release;
+  const wait = new Promise(resolve=>release=resolve);
+  return {wait,release};
+}
+
+function duplicatedTail() {
+  return {id:'failed',topic:'周末',starter:'deepseek',status:'failed',ended:'原时间',max_rounds:2,
+    messages:[{speaker:'user',round:0,text:'周末'},{speaker:'deepseek',round:1,text:'休息'},
+      {speaker:'chatgpt',round:2,text:'休息'}]};
+}
+
+function deletionRows() {
+  const row={id:'failed',revision:'a'.repeat(64),mode:'browser',topic:'同题 <b>标题</b>',starter:'deepseek',
+    status:'failed',max_rounds:10,started:'2026-12-13 01:12:37',messages:[{speaker:'user',text:'同题',round:0}]};
+  return [{...row,id:'done',revision:'b'.repeat(64),status:'done',started:'2026-12-13 01:36:42',
+    messages:[...row.messages,{speaker:'deepseek',text:'新局回复',round:1}]},row];
+}
+
+test('删除只作用于确认的本地历史，取消、Esc、同题、旧日志和待发草稿相互独立', async t => {
+  const job={running:false,record_id:'done',log:['最新的运行日志']};
+  const {page,el,posts}=await panel(t,{runs:deletionRows(),connected:true,job});
+  await el('#topicInput').fill('保留我的草稿');
+  const remove=el('[data-delete="failed"]');
+  await remove.click();
+  const dialog=el('#deleteDialog');
+  assert.equal(await dialog.isVisible(),true);
+  assert.match(await dialog.innerText(),/同题 <b>标题<\/b>/);
+  assert.equal(await el('#deleteTopic b').count(),0);
+  assert.match(await dialog.innerText(),/01:12:37.*0 轮.*失败/);
+  assert.match(await dialog.innerText(),/官网.*记忆/);
+  assert.equal(await el('#deleteCancel').evaluate(el=>document.activeElement===el),true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  await remove.click();
+  await el('#deleteCancel').click();
+  assert.deepEqual(posts,[]);
+  assert.equal(await el('.hist-item.is-active').getAttribute('data-run'),'done');
+  await remove.click();
+  await el('#deleteConfirm').evaluate(b=>{b.click();b.click()});
+  await remove.waitFor({state:'detached'});
+  assert.deepEqual(posts,[['/api/runs/delete',{id:'failed',revision:'a'.repeat(64)}]]);
+  assert.equal(await el('#stream .msg-bubble').innerText(),'新局回复');
+  assert.equal(await el('#topicInput').inputValue(),'保留我的草稿');
+  await el('[data-delete="done"]').click();
+  await el('#deleteConfirm').click();
+  await el('.hist-empty').waitFor();
+  assert.equal(await el('#topicTitle').innerText(),'新建对话');
+  assert.equal(await el('#topicInput').inputValue(),'保留我的草稿');
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.equal(await el('#resumeBtn').isVisible(),false);
+  assert.equal(posts.length,2);
+});
+
+test('删除不触发同步，记录变化要重新确认，运行中的会话禁止删除', async t => {
+  const runs=deletionRows();
+  runs[1].messages.push({speaker:'deepseek',round:1,text:'可恢复的历史'});
+  const {el,page,posts,state}=await panel(t,{runs,connected:true});
+  await page.setViewportSize({width:320,height:568});
+  await el('[data-delete=failed]').click();
+  assert.ok(await el('#deleteDialog').evaluate(n=>n.scrollWidth<=n.clientWidth && n.getBoundingClientRect().right <= innerWidth));
+  runs[1].revision='c'.repeat(64);
+  await el('#deleteConfirm').click();
+  await el('#toast.is-err').filter({hasText:'重新确认'}).waitFor();
+  assert.deepEqual(posts,[['/api/runs/delete',{id:'failed',revision:'a'.repeat(64)}]]);
+  assert.equal(await el('.hist-item').count(),2);
+  assert.equal(await el('#deleteDialog').isVisible(),false);
+  state.job={running:true,record_id:'done',elapsed:1};
+  runs[0].status='running';
+  await page.reload();
+  await el('#stopBtn').waitFor();
+  assert.equal(await el('[data-delete=done]:enabled').count(),0);
+  assert.equal(posts.length,1);
+});
+
+test('先发后到的状态响应不能把已经完成的对话和日志改回上一轮', async t => {
+  const {page, el, state, posts} = await panel(t,{connected:true});
+  const {wait, release} = pending();
+  await page.route(home + '/api/state', route => release(route), {times:1});
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await refresh();
+  const stale = await wait;
+  state.runs = deletionRows();
+  await refresh();
+  await el('#runStateText').filter({hasText:'已完成'}).waitFor();
+  const done = page.waitForEvent('requestfinished', r => r === stale.request());
+  await stale.fulfill({json:{...state, runs:[], job:{running:true,elapsed:2,log:['旧日志']}}});
+  await done;
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await el('#runStateText').innerText(),'已完成');
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.deepEqual(posts,[]);
+});
+
+test('新局还未写入历史时显示本局主题和零轮，随后接入真实记录', async t => {
+  const old = {id:'earlier',topic:'上一局题目',mode:'browser',starter:'chatgpt',status:'done',
+    max_rounds:2,messages:[{speaker:'chatgpt',round:2,text:'上一局内容'}]};
+  const {el,state,expectText} = await panel(t,{runs:[old]});
+  await el('#newBtn').click();
+  await el('#topicInput').fill('新局标题');
+  state.job = {running:true,mode:'browser',elapsed:0};
+  await el('#startBtn').click();
+  await el('#toast.is-ok').waitFor();
+  await expectText({topicTitle:'新局标题', statRounds:'0 / 5'});
+  assert.equal(await el('#history .is-active').count(),0);
+  assert.match(await el('#stream').textContent(),/新局标题/);
+  assert.doesNotMatch(await el('#stream').textContent(),/上一局内容/);
+  state.runs.unshift({...old,id:'later',topic:'新局标题',starter:'deepseek',max_rounds:5,
+    messages:[{speaker:'deepseek',round:1,text:'本局已回复'}]});
+  state.job.running = false;
+  await el('#stream').filter({hasText:'本局已回复'}).waitFor();
+  assert.equal(await el('#statRounds').textContent(),'1 / 5');
+  assert.equal(await el('#history .is-active').getAttribute('data-run'),'later');
+  await el('[data-run=earlier]').click();
+  assert.equal(await el('#topicTitle').textContent(),'上一局题目');
+});
+
+test('新建对话清空上一局日志，保留草稿，刷新状态后只显示下一局的输出', async t => {
+  const job = {running:true,mode:'browser',elapsed:1,log:['上一局输出']};
+  const {page,el,state,posts,expectText} = await panel(t,{connected:true,job});
+  await el('#logBody').filter({hasText:'上一局输出'}).waitFor();
+  state.job = {running:false,exit:1,log:['上一局错误']};
+  await el('#logBody').filter({hasText:'上一局错误'}).waitFor();
+  await el('#toggleLogBtn').click();
+  await el('#topicInput').fill('下一局草稿');
+  await el('#newBtn').click();
+  await expectText({logBody:'', logTitle:''});
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.equal(await el('#topicInput').inputValue(),'下一局草稿');
+  state.config.max_rounds = 7;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await el('#hintRounds').filter({hasText:'7'}).waitFor();
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.deepEqual(posts,[]);
+  state.job = {running:true,mode:'browser',elapsed:0,log:['下一局输出']};
+  await el('#startBtn').click();
+  await el('#logBody').filter({hasText:'下一局输出'}).waitFor();
+  assert.equal(await el('#logBody').textContent(),'下一局输出');
+});
+
+test('运行中新建对话清空日志，仍可停止，后续轮询不会把旧输出带回草稿', async t => {
+  const job = {running:true,mode:'browser',elapsed:1,log:['旧任务正在执行']};
+  const {el,state,posts} = await panel(t,{job});
+  await el('#logBody').filter({hasText:'旧任务正在执行'}).waitFor();
+  await el('#newBtn').click();
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.equal(await el('#stopBtn').isVisible(),true);
+  assert.equal(await el('#startBtn').isDisabled(),true);
+  state.job.elapsed = 3;
+  state.job.log.push('旧任务的新增输出');
+  await el('#runStateText').filter({hasText:'3s'}).waitFor();
+  assert.equal(await el('#logBody').textContent(),'');
+  await el('#toggleLogBtn').click();
+  await el('#logBody').filter({hasText:'旧任务的新增输出'}).waitFor();
+  await el('#newBtn').click();
+  state.job = {running:false,exit:0,log:['旧任务结束']};
+  await el('#startBtn:enabled').waitFor();
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.deepEqual(posts,[]);
+});
+
+test('预检被官网草稿拦下时解释未发送，查看设置不发起任务', async t => {
+  const run = {id:'held',topic:'我的题目',mode:'browser',starter:'deepseek',status:'failed',max_rounds:10,
+    use_memory:true,preflight_blocked:{chatgpt:'输入框有未发送的文字，已保留，请先手动处理'},
+    messages:[{speaker:'user',text:'我的题目',round:0}]};
+  const {page,el,posts,state,expectText} = await panel(t,{runs:[run],connected:true,sites:withDraft});
+  await expectText({runStateText:'未发送', statMemory:'未注入'});
+  assert.match(await el('#stream').textContent(),/ChatGPT.*未发送的文字/);
+  assert.equal(await el('#resumeBtn').isVisible(),false);
+  await el('#hintMode').click();
+  assert.match(await el('#webNotice').textContent(),/草稿/);
+  assert.match(await el('[data-site=chatgpt] button').textContent(),/查看草稿/);
+  assert.doesNotMatch(await el('[data-site=deepseek] button').textContent(),/草稿/);
+  // 日志是可截断的自由文本。只有结构化预检结果能证明没有发送。
+  delete run.preflight_blocked;
+  state.job = {record_id:run.id,running:false,log:['  [browser] 预检未通过，未发送任何消息。']};
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await el('#statMemory').textContent(),'开启');
+  assert.doesNotMatch(await el('#runStateText').textContent(),/未发送/);
+  assert.doesNotMatch(await el('#stream').textContent(),/未发送的文字/);
+  assert.deepEqual(posts,[]);
+});
+
+test('设置页说明只有开局才清空草稿，展示本身不会清理或发送', async t => {
+  const {page,state,el,posts} = await panel(t,{connected:true,sites:withDraft});
+  await el('#navSettings').click();
+  await el('#webNotice').filter({hasText:'开始对话'}).waitFor();
+  assert.match(await el('#webNotice').textContent(),/保留草稿.*清空.*附件/);
+  assert.match(await el('#device').textContent(),/开局清空草稿/);
+  assert.equal(await el('#device.is-off').count(),0);
+  state.browser.sites.deepseek={status:'login',message:'请登录'};
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await el('#device.is-off').count(),1);
+  assert.doesNotMatch(await el('#device').textContent(),/开局清空草稿/);
+  assert.deepEqual(posts,[]);
+});
+
+test('重置窗口清除两份草稿、候选、旧统计和日志，保留设置、历史和连接', async t => {
+  const run = {id:'first',topic:'保留这条',mode:'browser',starter:'deepseek',max_rounds:5,
+    status:'failed',messages:[{speaker:'user',text:'历史主题',round:0}]};
+  const {page,el,posts,state,expectText} = await panel(t,{runs:[run]});
+  const input = el('#topicInput');
+  await input.fill('手动未发草稿');
+  await el('[data-kind=gemini]').click();
+  await el('#topicUseMemory').uncheck();
+  await el('#generateTopics').click();
+  await el('#topicOptions button').click();
+  await el('#newBtn').click();
+  assert.equal(await input.inputValue(),question);
+  await el('[data-run=first]').click();
+  const before = JSON.stringify({posts,state});
+  assert.equal(await el('#resetChatBtn').count(),1);
+  await el('#resetChatBtn').click();
+  await expectText({topicTitle:'新建对话', runStateText:'空闲', statRounds:'0 / 0'});
+  assert.equal(await el('.round-pip, .hist-item.is-active, .msg--user, .msg, .cat-review').count(),0);
+  assert.equal(await el('#logbar').isVisible(),false);
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.equal(await el('[data-kind=manual]').getAttribute('aria-pressed'),'true');
+  assert.equal(await input.inputValue(),'');
+  assert.equal(await el('#hintMemory').textContent(),'开');
+  assert.equal(await el('#topicOptions button, #cuePreview input').count(),0);
+  assert.equal(await el('#topicSources').textContent(),'');
+  assert.equal(JSON.stringify({posts,state}),before);
+  assert.equal(await el('.hist-item').count(),1);
+  await el('[data-kind=gemini]').click();
+  assert.ok(await el('#topicUseMemory').isChecked());
+  assert.equal(await input.inputValue(),'');
+  await el('#dismissTopics').click();
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await el('#topicTitle').textContent(),'新建对话');
+  await el('[data-run=first]').click();
+  assert.equal(await el('#topicTitle').textContent(),'保留这条');
+  assert.deepEqual(posts.filter(([path])=>path==='/api/start'||path==='/api/stop'),[]);
+});
+
+test('任务运行时禁止重置，完成后重置清除退出日志，刷新不会带回旧日志', async t => {
+  const {page,el,state,requests} = await panel(t);
+  state.job = {running:true,mode:'browser',elapsed:0,log:['临时日志']};
+  await el('#topicInput').fill('模拟任务');
+  await el('#startBtn').click();
+  await el('#logbar').waitFor();
+  assert.equal(await el('#resetChatBtn').count(),1);
+  assert.equal(await el('#resetChatBtn').isDisabled(),true);
+  state.job = {running:false,exit:1,log:['错误输出']};
+  await el('#resetChatBtn:enabled').waitFor();
+  assert.equal(await el('#logBody').textContent(),'错误输出');
+  await el('#resetChatBtn').click();
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.equal(await el('#logbar').isVisible(),false);
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await el('#logBody').textContent(),'');
+  assert.equal(requests('/api/start').length,1);
+  assert.deepEqual(requests('/api/stop'),[]);
+});
+
+test('旧失败记录末轮重复时只展示可确认的发言，核对后按实际发言者显示官网回复', async t => {
+  const run = duplicatedTail();
+  const {page,el,posts,expectText} = await panel(t,{runs:[run]});
+  assert.deepEqual(await el('#stream .msg-bubble').allTextContents(),['休息']);
+  assert.match(await el('#stream').textContent(),/ChatGPT.*待核对/);
+  await expectText({statRounds:'1 / 2', statChars:'4'});
+  Object.assign(run.messages[2],{text:'赞同，去公园。',recovered:true});
+  await page.reload();
+  await el('#stream .msg--chatgpt .msg-bubble').waitFor();
+  assert.equal(await el('#stream .msg--deepseek .msg-bubble').textContent(),'休息');
+  assert.equal(await el('#stream .msg--chatgpt .msg-bubble').textContent(),'赞同，去公园。');
+  assert.match(await el('#stream .msg--chatgpt .msg-head').textContent(),/官网补回/);
+  assert.equal(await el('#statRounds').textContent(),'2 / 2');
+  assert.match(await el('#resumeTitle').textContent(),/第 3 轮/);
+  assert.deepEqual(posts,[]);
+});
+
+test('补回对方的收尾建议后预告直接结束，选中记录不会发送', async t => {
+  const run = {id:'ready',topic:'周末',starter:'deepseek',status:'failed',mode:'browser',
+    max_rounds:10,auto_converge:true,messages:[{speaker:'user',round:0,text:'周末'},
+      {speaker:'deepseek',round:1,text:'休息',suggests_end:true},
+      {speaker:'chatgpt',round:2,text:'同意',suggests_end:true,recovered:true}]};
+  const {page,state,el,posts}=await panel(t,{runs:[run],connected:true});
+  await el('#resumeBtn:enabled').waitFor();
+  assert.match(await el('#resumeTitle').textContent(),/双方.*收尾.*不再发送/);
+  assert.deepEqual(posts,[]);
+  state.config.auto_converge=false;
+  await page.reload();
+  await el('#resumeBtn:enabled').waitFor();
+  assert.match(await el('#resumeTitle').textContent(),/第 3 轮/);
+});
+
+test('正常记录或已核实的同文回复不会被当作旧剪贴板内容隐藏', async t => {
+  for (const fields of [{status:'done'},{status:'failed',mode:'browser'}]) {
+    const {el} = await panel(t,{runs:[{...fields,id:'same',starter:'chatgpt',topic:'问候',max_rounds:2,
+      messages:[{speaker:'user',round:0,text:'问候'},{speaker:'chatgpt',round:1,text:'你好'},
+        {speaker:'deepseek',round:2,text:'你好'}]}]});
+    assert.deepEqual(await el('#stream .msg-bubble').allTextContents(),['你好','你好']);
+  }
+});
+
+test('选中异常历史时自动核对，刷新气泡后仍由用户决定是否恢复', async t => {
+  const run = duplicatedTail();
+  const {wait,release} = pending();
+  const {el,posts} = await panel(t,{connected:true, runs:[{...run,id:'done',status:'done'},run],
+    sync:async () => {
+      await wait;
+      Object.assign(run.messages[2],{text:'好，去公园吧。',recovered:true});
+      return {ok:true,recovered:2};
+    }});
+  await el('[data-run=done]').click();
+  await el('#topicInput').fill('保留草稿');
+  await el('[data-run=failed]').click();
+  await el('#resumeBar').filter({hasText:'正在核对'}).waitFor();
+  assert.equal(await el('#resumeBtn').isDisabled(),true);
+  assert.equal(await el('#stream .msg--chatgpt .msg-bubble').count(),0);
+  release();
+  await el('#stream .msg--chatgpt .msg-bubble').filter({hasText:'好，去公园吧。'}).waitFor();
+  await el('#resumeBtn:enabled').waitFor();
+  assert.match(await el('#resumeTitle').textContent(),/第 3 轮/);
+  assert.equal(await el('#topicInput').inputValue(),'保留草稿');
+  assert.deepEqual(posts,[['/api/runs/sync',{id:'failed',ended:'原时间',messages:3}]]);
+});
+
+test('自动核对失败不续聊、不改记录，用户可以重新选中历史核对', async t => {
+  const run = {id:'stopped',topic:'周末',starter:'chatgpt',status:'stopped',max_rounds:5,
+    messages:[{speaker:'user',round:0,text:'周末'},{speaker:'chatgpt',round:1,text:'天气很好'}]};
+  const {page,state,el,posts}=await panel(t,{runs:[run],sync:()=>({ok:false,error:'原会话不匹配'})});
+  await el('.hist-item').click();
+  assert.deepEqual(posts,[]);
+  state.browser.window_open=true;
+  await page.reload();
+  for (let i=0;i<2;i++) {
+    await el('.hist-item').click();
+    await el('#resumeHint').filter({hasText:'原会话不匹配'}).waitFor();
+  }
+  assert.deepEqual(posts.map(([path])=>path),['/api/runs/sync','/api/runs/sync']);
+  assert.equal(await el('.msg--chatgpt .msg-bubble').textContent(),'天气很好');
+});
+
+test('同步期间切换到已被移除的记录，不能转而反复同步默认历史', async t => {
+  const run = {id:'old',topic:'周末',starter:'deepseek',status:'stopped',max_rounds:4,
+    messages:[{speaker:'user',round:0,text:'周末'},{speaker:'deepseek',round:1,text:'休息'}]};
+  const {wait,release} = pending();
+  const {el,requests} = await panel(t,{connected:true, runs:[run,{...run,id:'gone'}],
+    sync:async state=>{
+      await wait;
+      state.runs.length = 1;
+      return {ok:true,recovered:null};
+    }});
+  await el('[data-run=old]').click();
+  await el('#resumeBar').filter({hasText:'正在核对'}).waitFor();
+  await el('[data-run=gone]').click();
+  release();
+  await el('[data-run=gone]').waitFor({state:'detached'});
+  await el('#resumeBtn:enabled').waitFor({timeout:1500});
+  assert.equal(requests('/api/runs/sync').length,1);
+});
+
+test('选中旧失败记录点击恢复，只请求一次续聊，自动停在原历史并保留其他草稿', async t => {
+  const run = {...duplicatedTail(),use_memory:true};
+  const {page,state,el,requests} = await panel(t,{runs:[{...run,id:'newer',status:'done'},run]});
+  assert.equal(await el('#resumeBtn').isVisible(),false);
+  state.browser.window_open = true;
+  Object.assign(state.config, {max_rounds:10,auto_converge:true,gemini_review:true});
+  await page.reload();
+  await el('[data-run=failed]').click();
+  await el('#topicInput').fill('还没发送的新题');
+  await el('#resumeBtn:enabled').waitFor();
+  const hint = await el('#resumeBar').textContent();
+  for (const pattern of [/第 2 轮/, /10 轮/, /不读写记忆.*不点评/]) assert.match(hint,pattern);
+  await el('#resumeBtn').evaluate(b=>{b.click();b.click();});
+  await el('#stopBtn').waitFor();
+  assert.deepEqual(requests('/api/resume'),[{id:run.id,mode:'browser',max_rounds:10,auto_converge:true,ended:'原时间',messages:3}]);
+  assert.equal(await el('#topicInput').inputValue(),'还没发送的新题');
+  assert.equal(await el('.hist-item.is-active').getAttribute('data-run'),run.id);
+  assert.deepEqual(requests('/api/start'),[]);
+  state.job.running = false;
+  run.messages[2].text='官网读回的真实回复';
+  Object.assign(run,{status:'done',max_rounds:10,end_reason:'converged',use_memory:false});
+  await el('#stream').filter({hasText:'官网读回的真实回复'}).waitFor();
+  assert.equal(await el('#runStateText').textContent(),'已收敛');
+  assert.equal(await el('#resumeBtn').isVisible(),false);
+  assert.ok(state.config.gemini_review && state.config.use_memory);
+});
+
+test('选题、编辑和回车不发送，手动与 Gemini 草稿分开，点击才启动', async t => {
+  const {el,requests} = await panel(t);
+  const input = el('#topicInput');
+  await input.fill('人手准备的题');
+  await el('[data-kind=gemini]').click();
+  await el('#cuePreview [data-site=deepseek]').uncheck();
+  assert.equal(await el('#generateTopics').isDisabled(), true);
+  await el('#cuePreview [data-site=deepseek]').check();
+  await el('#generateTopics').click();
+  await el('#topicOptions button').click();
+  assert.deepEqual(requests('/api/gemini/topics'), [
+    {use_memory:true,web_search:true,selected:{deepseek:['a1'],chatgpt:['b1']}}]);
+  assert.equal(await input.inputValue(), question);
+  await input.press('Enter');
+  await input.fill('修改后的开场');
+  await el('[data-kind=manual]').click();
+  assert.equal(await input.inputValue(), '人手准备的题');
+  await el('[data-kind=gemini]').click();
+  await el('#dismissTopics').click();
+  assert.equal(await input.inputValue(), '修改后的开场');
+  assert.deepEqual(requests('/api/start'), []);
+  await el('#startBtn').click();
+  await el('#toast.is-ok').waitFor();
+  assert.deepEqual(requests('/api/start'), [{topic:'修改后的开场',mode:'browser',use_memory:true,gemini_review:false,share_topic:true}]);
+});
+
+test('无记忆模式不取摘录，变更取材选项后旧题不能冒充新候选', async t => {
+  const {el,requests} = await panel(t,{config:{use_memory:false}});
+  await el('[data-kind=gemini]').click();
+  await el('#generateTopics').click();
+  await el('#topicOptions button').waitFor();
+  assert.deepEqual(requests('/api/gemini/preview'), []);
+  assert.deepEqual(requests('/api/gemini/topics'), [{use_memory:false,web_search:true}]);
+  await el('#topicSearch').uncheck();
+  assert.equal(await el('#topicOptions button').count(), 0);
+  await el('#topicUseMemory').check();
+  await el('#cuePreview input:checked').first().waitFor();
+  assert.deepEqual(requests('/api/start'), []);
+});
+
+test('只保留手动与 Gemini 两个入口，无记忆玩法使用普通题框与开局流程', async t => {
+  const {el,requests,state,expectText} = await panel(t);
+  assert.deepEqual((await el('.topic-choices button').allTextContents()).map(s=>s.trim()),['手动出题','Gemini 出题']);
+  await el('#navSettings').click();
+  await el('label:has(#cfgReview) .toggle-track').click();
+  await el('#toast.is-ok').waitFor();
+  assert.deepEqual(requests('/api/config'), [{gemini_review:true}]);
+  await el('#navChat').click();
+  await el('#topicInput').fill('人工题目');
+  await el('[data-kind=gemini]').click();
+  await el('#topicUseMemory').uncheck();
+  await el('#generateTopics').click();
+  await el('#topicOptions button').click();
+  assert.equal(await el('#topicInput').inputValue(), question);
+  await expectText({hintRounds:'5', hintMemory:'关', hintConverge:'开'});
+  assert.ok(await el('#reviewHint').isVisible());
+  await el('#startBtn').click();
+  await el('[data-kind=manual]:enabled').waitFor();
+  assert.equal(await el('#topicInput').inputValue(), '');
+  assert.ok(await el('#startBtn').isDisabled());
+  assert.deepEqual(requests('/api/start'), [{topic:question,mode:'browser',use_memory:false,gemini_review:true,share_topic:true}]);
+  assert.ok(state.config.use_memory);
+  await el('[data-kind=manual]').click();
+  assert.equal(await el('#topicInput').inputValue(), '人工题目');
+});
+
+test('揭晓与点评各显示一次，点评按纯文本渲染', async t => {
+  const run = {id:'game1',topic:'盲猜',mode:'browser',starter:'deepseek',status:'done',game:'guess_model',
+    end_reason:'revealed',max_rounds:4,use_memory:false,
+    result:{winner:'deepseek',correct:{deepseek:true,chatgpt:false}},
+    messages:['第一问','第一答','我的判断：GPT','我的判断：其他'].map((text,i)=>
+      ({speaker:i%2?'chatgpt':'deepseek',round:i+1,text,sealed:i>1})),
+    review:{status:'done',text:'<em>最后一次试探很巧妙。</em>'}};
+  const {el,posts} = await panel(t,{runs:[run]});
+  assert.match(await el('#stream .end-note').textContent(), /鲸鱼娘 获胜/);
+  assert.equal(await el('.cat-review').count(),1);
+  assert.equal(await el('.cat-review p').textContent(),run.review.text);
+  assert.equal(await el('.cat-review em').count(),0);
+  assert.deepEqual(posts,[]);
+});
+
+test('不同大小的 PC 窗口、竖屏与矮屏可使用题框和候选面板', async t => {
+  const {page,el} = await panel(t);
+  const sized = async s => {
+    const ok = await el(s).evaluate(n => {
+      const r = n.getBoundingClientRect();
+      return r.left >= -1 && r.right <= innerWidth + 1 && r.width > 0 && r.height > 0 &&
+        n.scrollWidth <= n.clientWidth + 1;
+    });
+    assert.ok(ok, JSON.stringify(page.viewportSize()) + ' ' + s);
+  };
+  for (const [width,height] of [[1920,1080],[1366,768],[1024,600],[844,390],[390,844],[320,568]]) {
+    await page.setViewportSize({width,height});
+    await el('[data-kind=manual]').click();
+    await sized('#topicModes');
+    await sized('#startBtn');
+    await sized('#resetChatBtn');
+    await el('[data-kind=gemini]').click();
+    await el('#generateTopics').click();
+    await el('#topicOptions button').waitFor();
+    await sized('#topicDialog');
+    await sized('#topicOptions button');
+    await el('#topicOptions button').click();
+    await sized('#topicInput');
+    await sized('#startBtn');
+    await el('#navSettings').click();
+    await sized('#musePanel');
+    await el('#navChat').click();
+  }
+});
+
+test('设置页 · 后台 403 可切换到有窗口检查，等待中显示站点，不启动对话', async t => {
+  const {wait:done, release:finish} = pending();
+  const sites = {deepseek:ready,chatgpt:{status:'forbidden',message:'403'}};
+  const {page,el,posts} = await panel(t,{config:{browser_headless:true},sites,check: async state => {
+    state.browser = {checking:true, sites:{deepseek:ready, chatgpt:{status:'verifying',message:'等待验证'}}};
+    await done;
+    state.browser = {window_open:true, sites:{deepseek:ready,chatgpt:ready}};
+  }});
+  t.after(finish);
+
+  await el('#navSettings').click();
+  await el('[data-status="forbidden"]').waitFor({timeout: 3000});
+  const open = page.getByRole('button', {name: '切换到有窗口检查'});
+  assert.equal(await open.isVisible(), true);
+  await open.click();
+  await el('[data-site="chatgpt"] [data-status="verifying"]').waitFor({timeout: 5000});
+  assert.equal(await el('#cfgHeadless').isChecked(), false);
+  assert.equal(await el('#checkWebBtn').isDisabled(), true);
+  finish();
+  await el('[data-site="chatgpt"] [data-status="ready"]').waitFor({timeout: 3000});
+  assert.equal(await open.isVisible(), false);
+  assert.deepEqual(posts.map(([path])=>path), ['/api/config', '/api/browser/check']);
+  const close = page.getByRole('button', {name: '关闭专用窗口'});
+  assert.equal(await close.isVisible(), true);
+  await close.click();
+  await close.waitFor({state: 'hidden', timeout: 2000});
+  await el('[data-site="chatgpt"] button').click();
+  await close.waitFor({state: 'visible', timeout: 2000});
+  assert.match(await el('#webNotice').innerText(), /保持.*打开/);
+  for (const width of [320, 640, 1366, 1920]) {
+    await page.setViewportSize({width, height: 768});
+    assert.equal(await el('.settings-scroll').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  }
+  assert.deepEqual(posts.slice(2).map(([path])=>path), ['/api/browser/close', '/api/browser/login']);
+});

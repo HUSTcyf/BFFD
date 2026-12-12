@@ -1,7 +1,7 @@
-"""离线回归测试。运行 python -m unittest test_regressions。"""
+"""离线回归测试。运行 python -m unittest tests.test_regressions。"""
+import json
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from copy import deepcopy
 import xml.etree.ElementTree as ET
 from unittest.mock import Mock, patch
 
@@ -11,6 +11,7 @@ import config
 import server
 import test_scroll_quick
 from test_scroll_quick import visible_paragraphs
+from tests.fixtures import FACTS, LocalCase
 
 
 class DumpTreeTest(unittest.TestCase):
@@ -119,25 +120,26 @@ class FullscreenScrollTest(unittest.TestCase):
         marker.set("bounds", "[100,590][900,660]")
         self.assertEqual(visible_paragraphs(self.root, duel.DEEPSEEK, prompt), ["短回答", "全文记录完毕"])
 
-    def test_copy_button_partly_covered_by_editor(self):
+    @staticmethod
+    def add_actions(tree):
         for label in ("复制", "喜欢", "分享"):
-            ET.SubElement(self.root[0], "node", {
+            ET.SubElement(tree[0], "node", {
                 "package": duel.DEEPSEEK.pkg, "content-desc": label, "bounds": "[100,1200][200,1300]",
             })
+
+    def test_copy_button_partly_covered_by_editor(self):
+        self.add_actions(self.root)
         self.assertIsNotNone(duel.find_last_copy_button(self.root, duel.DEEPSEEK))
         self.root.find(".//node[@class='android.widget.EditText']").set("bounds", "[0,1270][900,1800]")
         self.assertIsNone(duel.find_last_copy_button(self.root, duel.DEEPSEEK))
 
     def test_native_jump_once_and_check_without_scrolling(self):
-        bottom = ET.fromstring(ET.tostring(self.root))
+        bottom = deepcopy(self.root)
         arrow = ET.SubElement(self.root[0], "node", {
             "package": duel.DEEPSEEK.pkg, "content-desc": "转至底部", "clickable": "true",
             "bounds": "[800,1100][860,1160]",
         })
-        for label in ("复制", "喜欢", "分享"):
-            ET.SubElement(bottom[0], "node", {
-                "package": duel.DEEPSEEK.pkg, "content-desc": label, "bounds": "[100,1200][200,1300]",
-            })
+        self.add_actions(bottom)
         with patch.object(duel, "shell") as shell, patch.object(duel, "dump_tree", return_value=bottom) as grab:
             self.assertIs(duel._locate_copy_tree(duel.DEEPSEEK, self.root, "", settle=0), bottom)
             shell.assert_called_once_with("input tap 830 1130")
@@ -147,10 +149,7 @@ class FullscreenScrollTest(unittest.TestCase):
 
     @patch.object(duel, "shell")
     def test_generated_button_is_ignored_while_still_streaming(self, shell):
-        for label in ("复制", "喜欢", "分享"):
-            ET.SubElement(self.root[0], "node", {
-                "package": duel.DEEPSEEK.pkg, "content-desc": label, "bounds": "[100,1200][200,1300]",
-            })
+        self.add_actions(self.root)
         ET.SubElement(self.root[0], "node", {"package": duel.DEEPSEEK.pkg, "resource-id": "chat_stop"})
         self.assertFalse(duel.is_done(self.root, duel.DEEPSEEK))
         self.assertIsNone(duel._locate_copy_tree(duel.DEEPSEEK, self.root, ""))
@@ -158,7 +157,7 @@ class FullscreenScrollTest(unittest.TestCase):
 
     @patch.object(duel, "shell")
     def test_fullscreen_checks_bottom_even_with_visible_copy(self, shell):
-        bottom = ET.fromstring(ET.tostring(self.root))
+        bottom = deepcopy(self.root)
         bottom.find(".//node[@class='android.widget.TextView']").set("text", "最新回答")
         with patch.object(duel, "dump_tree", side_effect=[self.root, bottom, bottom]), \
              patch.object(duel, "find_last_copy_button", return_value=bottom):
@@ -221,25 +220,25 @@ class SplitScrollTest(unittest.TestCase):
         self.root[0][0][-1][0].set("bounds", "[1022,2180][1108,2240]")
         self.assertIsNone(duel.find_last_copy_button(self.root, duel.CHATGPT))
 
-    @patch.object(duel, "_keyboard_shown", return_value=False)
-    @patch.object(duel, "shell")
-    def test_chatgpt_scrolls_past_old_copy_in_split_without_tapping_arrow(self, shell, keyboard):
-        bottom = ET.fromstring(ET.tostring(self.root))
+    def add_arrow(self):
+        bottom = deepcopy(self.root)
         ET.SubElement(self.root[0], "node", {
             "package": duel.CHATGPT.pkg, "content-desc": "滚动到底部", "clickable": "true",
             "bounds": "[600,2200][660,2260]",
         })
+        return bottom
+
+    @patch.object(duel, "_keyboard_shown", return_value=False)
+    @patch.object(duel, "shell")
+    def test_chatgpt_scrolls_past_old_copy_in_split_without_tapping_arrow(self, shell, keyboard):
+        bottom = self.add_arrow()
         with patch.object(duel, "dump_tree", side_effect=[self.root, bottom]):
             self.assertIs(duel._wait_done_tree(duel.CHATGPT, 5, 0, ""), bottom)
         shell.assert_called_once_with("input mouse scroll 630 1956 --axis VSCROLL,-48")
 
     @patch.object(duel, "shell")
     def test_chatgpt_fullscreen_uses_scroll_even_with_clickable_arrow(self, shell):
-        bottom = ET.fromstring(ET.tostring(self.root))
-        ET.SubElement(self.root[0], "node", {
-            "package": duel.CHATGPT.pkg, "content-desc": "滚动到底部", "clickable": "true",
-            "bounds": "[600,2200][660,2260]",
-        })
+        bottom = self.add_arrow()
         with patch.object(duel, "SPLIT_MODE", False), \
              patch.object(duel, "dump_tree", side_effect=[bottom, bottom]):
             self.assertIs(duel._locate_copy_tree(duel.CHATGPT, self.root, "", settle=0), bottom)
@@ -249,7 +248,7 @@ class SplitScrollTest(unittest.TestCase):
 
     @patch.object(duel, "shell")
     def test_long_scroll_can_finish_in_one_wheel_event(self, shell):
-        top = ET.fromstring(ET.tostring(self.root))
+        top = deepcopy(self.root)
         panel = top[0][0]
         panel[0].set("text", "第一章")
         del panel[1:]
@@ -273,7 +272,7 @@ class SplitScrollTest(unittest.TestCase):
 
     @patch.object(duel.time, "sleep")
     def test_wait_counts_capture_time_not_extra_delay(self, sleep):
-        streaming = ET.fromstring(ET.tostring(self.root))
+        streaming = deepcopy(self.root)
         ET.SubElement(streaming[0], "node", {"package": duel.CHATGPT.pkg, "content-desc":"停止回复"})
         clock = [0.0]
         results = iter([streaming, self.root])
@@ -287,16 +286,16 @@ class SplitScrollTest(unittest.TestCase):
 
     @patch.object(memory.time, "sleep")
     def test_memory_wait_uses_new_action_row_but_not_old_answer(self, sleep):
-        old = ET.fromstring(ET.tostring(self.root))
+        old = deepcopy(self.root)
         old[0][0][0].set("text", "上轮回答")
         with patch.object(duel, "dump_tree", side_effect=[old, self.root]) as grab:
             self.assertEqual(memory.wait_new_answer(duel.CHATGPT, "上轮回答", poll=0), "核实来源")
         self.assertEqual(grab.call_count, 2)
 
     def test_memory_empty_tree_or_generation_resets_stability(self):
-        text_only = ET.fromstring(ET.tostring(self.root))
+        text_only = deepcopy(self.root)
         del text_only[0][0][1:]
-        streaming = ET.fromstring(ET.tostring(self.root))
+        streaming = deepcopy(self.root)
         ET.SubElement(streaming[0], "node", {"package": duel.CHATGPT.pkg, "content-desc": "停止生成"})
         trees = [text_only, text_only, ET.Element("hierarchy"), text_only, streaming, self.root]
         with patch.object(duel, "dump_tree", side_effect=trees) as grab:
@@ -305,7 +304,7 @@ class SplitScrollTest(unittest.TestCase):
 
     @patch.object(duel, "shell")
     def test_stuck_large_wheel_falls_back_to_one_small_wheel(self, shell):
-        top = ET.fromstring(ET.tostring(self.root))
+        top = deepcopy(self.root)
         ET.SubElement(top[0], "node", {"package": duel.CHATGPT.pkg, "content-desc": "滚动到底部",
                                       "bounds": "[570,2020][690,2140]"})
         with patch.object(duel, "SPLIT_MODE", False), patch.object(duel, "dump_tree", side_effect=[top, self.root, self.root]):
@@ -395,7 +394,31 @@ class StopJobTest(unittest.TestCase):
             self.assertTrue(server.job_state()["stopped"])
 
 
-class MemoryTest(unittest.TestCase):
+class MemoryTest(LocalCase):
+    def test_memory_settings_apply_without_restarting_the_panel(self):
+        facts = memory.parse_facts(FACTS)
+        config.save({"top_k": 1, "max_fact_len": 4, "history_keep": 1, "keep_always": []})
+        self.assertEqual(memory.parse_facts(FACTS), [])
+        self.assertEqual(memory.merge_facts(facts, []), [])
+        memory.HISTORY_DIR.mkdir(parents=True)
+        backup = memory.HISTORY_DIR / "deepseek_000-手动备份.json"
+        backup.write_bytes(b"keep")
+        for _ in range(3):
+            memory.save_facts("deepseek", "渡口", facts)
+        self.assertEqual(len(memory.retrieve("deepseek", "渡口")), 1)
+        self.assertEqual(backup.read_bytes(), b"keep")
+        self.assertEqual(len(list(memory.HISTORY_DIR.glob("*.json"))), 2)
+
+    def test_legacy_migration_never_overwrites_existing_memory(self):
+        facts = memory.parse_facts(FACTS)
+        memory.save_facts("chatgpt", "当前", facts)
+        older = {"facts": [], "source_title": "旧版"}
+        memory.LEGACY_FILE.write_text(json.dumps(dict.fromkeys(("deepseek", "chatgpt"), older)), encoding="utf-8")
+        migrated = memory.load_memory()
+        self.assertEqual(migrated["chatgpt"]["facts"], facts)
+        self.assertEqual(migrated["deepseek"]["source_title"], "旧版")
+        self.assertEqual(len(list(memory.HISTORY_DIR.glob("legacy_*.json"))), 1)
+
     @patch.object(memory, "save_facts")
     @patch.object(memory, "extract_from_history", side_effect=[[{"fact": "已有事实"}], []])
     def test_failed_second_extraction_preserves_both_memories(self, extract, save):
@@ -411,7 +434,7 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(len(memory.retrieve("deepseek", "", 1)), 1)
 
 
-class SettingsTest(unittest.TestCase):
+class SettingsTest(LocalCase):
     def test_malformed_history_titles_are_rejected_before_start(self):
         for histories in [None, [], {"chatgpt": 3, "deepseek": "题目"}, {"chatgpt": "  ", "deepseek": "题目"}]:
             with self.subTest(histories=histories), patch.object(server, "start_job") as start:
@@ -423,11 +446,10 @@ class SettingsTest(unittest.TestCase):
                 start.assert_not_called()
 
     def test_invalid_patch_preserves_saved_config(self):
-        with TemporaryDirectory() as tmp, patch.object(config, "CONFIG_FILE", Path(tmp) / "config.json"):
-            saved = config.save({"use_split": False})
-            with self.assertRaises(ValueError):
-                config.save({"use_split": True, "top_k": "bad"})
-            self.assertEqual(config.load(), saved)
+        saved = config.save({"use_split": False})
+        with self.assertRaises(ValueError):
+            config.save({"use_split": True, "top_k": "bad"})
+        self.assertEqual(config.load(), saved)
 
     @patch.object(duel, "run", return_value=True)
     def test_explicit_split_overrides_config_with_optional_arguments_omitted(self, run):

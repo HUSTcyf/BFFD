@@ -1,15 +1,6 @@
-"""大肥鱼与大肥龙 —— 让 DeepSeek 和 ChatGPT 互相对话。
+"""在 PC 网页或手机 ADB 模式下让 DeepSeek 与 ChatGPT 轮流发言。
 
-adb 驱动，不往手机装自动化 APK。依赖 adb + ADBKeyboard（灌中文文本用）。
-
-核心流程（每轮）：
-    1. 等 A 生成完，定位最新回复的操作行
-    2. 可能收尾时只在 A 核对正文与记忆，检查双方建议和轮数上限
-    3. 需要继续才把公开回复发给 B
-
-所有定位都走 content-desc / text / class，**不写死坐标**，
-因为竖屏/横屏/分屏下 bounds 全变，但 desc 和 text 不变。
-滚动位置也按当前消息面板和输入框的实际边界计算。
+每轮先核对公开回复和收尾标记。达到上限或双方连续建议结束时不再转发。
 """
 from __future__ import annotations
 
@@ -22,18 +13,16 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import cache
 
-from convergence import Convergence, contains_notes
+from convergence import Convergence, Decision, contains_notes
 
 
+@cache
 def _find_adb() -> str:
-    """定位 adb。
-
-    优先级：环境变量 ADB > PATH 里的 adb > 几个常见安装位置。
-    兜底是为了开箱能用 —— Windows 上 platform-tools 装在 D 盘很常见，
-    但没加进 PATH。
-    """
+    """按 ADB 环境变量、PATH、常用安装目录的顺序定位 adb。"""
     env = os.environ.get("ADB")
     if env:
         return env
@@ -51,7 +40,6 @@ def _find_adb() -> str:
     return "adb"  # 找不到就让 subprocess 报错，报错信息里能看出路径问题
 
 
-ADB = _find_adb()
 ADB_IME = "com.android.adbkeyboard/.AdbIME"
 # MSYS_NO_PATHCONV=1 必须设，否则 Git Bash 会把 /sdcard/xxx 转成
 # D:/WorkBuddy/.../sdcard/xxx。
@@ -65,7 +53,7 @@ ADB_ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}
 def adb(*args: str, timeout: int = 60) -> str:
     """跑一条 adb 命令，返回 stdout。"""
     r = subprocess.run(
-        [ADB, *args],
+        [_find_adb(), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -196,15 +184,10 @@ def wake_and_unlock() -> bool:
     return True
 
 
-def set_landscape(on: bool = True) -> None:
-    """锁定横屏（关掉自动旋转）或恢复竖屏。
-
-    accelerometer_rotation=0 关自动旋转，user_rotation 指定方向
-    （0=竖 1=横 2=倒竖 3=倒横）。
-    """
+def _lock_portrait(settle: float) -> None:
     shell("settings put system accelerometer_rotation 0")
-    shell(f"settings put system user_rotation {1 if on else 0}")
-    time.sleep(2.0)
+    shell("settings put system user_rotation 0")
+    time.sleep(settle)
 
 
 def task_id_of(pkg: str) -> int | None:
@@ -257,47 +240,11 @@ def exit_all_split() -> None:
     SPLIT_MODE = False
 
 
-def ensure_landscape(max_tries: int = 3) -> bool:
-    """锁定横屏并**验证**真的转过去了。
-
-    实测 2026-12-10：设完 settings 后旋转可能没生效（设备锁屏时设置会被
-    回退，accelerometer_rotation 悄悄变回 1）。不验证就会出现"在竖屏下分屏"
-    这种隐蔽错误，所以这里轮询确认，必要时重设。
-    """
-    for i in range(max_tries):
-        shell("settings put system accelerometer_rotation 0")
-        shell("settings put system user_rotation 1")
-        time.sleep(2.5)
-        if _is_landscape():
-            return True
-        # 打印现场，方便定位为什么转不过去
-        acc = shell("settings get system accelerometer_rotation").strip()
-        rot = shell("settings get system user_rotation").strip()
-        focus = shell("dumpsys window | grep -m1 mCurrentFocus").strip()
-        print(
-            f"  [split] 第 {i + 1} 次设横屏未生效："
-            f"accel={acc} rot={rot} 锁屏={_is_locked()} focus={focus[:70]}"
-        )
-    return False
-
-
 def enter_split_screen(a: AppSpec, b: AppSpec) -> bool:
-    """竖屏 + 上下分屏：a 在上，b 在下。
+    """竖屏上下分屏，a 在上、b 在下。
 
-    用 WMShell 的 splitscreen 命令：
-        dumpsys activity service SystemUIService WMShell splitscreen moveToSideStage <taskId> <位置>
-    位置 0 = 上/左，1 = 下/右。本项目固定用竖屏，所以是上下分屏。
-
-    ⚠️ **只对第一个 App 调用一次**（实测 2026-12-10）：
-      - 调一次之后，另一个最近任务会**自动**填进另一侧，两个任务都变成
-        multi-window，屏幕也不会锁。
-      - 对第二个 App 再调一次 `moveToSideStage` 会**把屏幕锁上**，
-        之后树里只剩 systemui、截图是黑帧，表现为"所有按钮都找不到"
-        这种毫无线索的失败。逐步诊断确认就是这一步触发的。
-
-    前置条件（缺一不可，都是实测踩出来的）：
-      1. **先清掉残留分屏** —— 僵尸任务会让 moveToSideStage 锁屏。
-      2. 两个 App 都在最近任务里，且取到的是 displayId=0 的活任务。
+    先清理残留任务。部分设备再次调用 moveToSideStage 会锁屏，
+    因此只移动 a 一次，让系统把最近的另一个活任务 b 自动填入下方。
     """
     global SPLIT_MODE
 
@@ -307,13 +254,7 @@ def enter_split_screen(a: AppSpec, b: AppSpec) -> bool:
 
     exit_all_split()
 
-    # 只用竖屏分屏（2026-12-10 用户决定）。
-    # 横屏在这台机器上反复出问题：设了 settings 也不生效（锁屏强制竖屏、
-    # 分屏后又被系统改回去），而所有坐标都是相对窗口算的，竖屏上下分屏
-    # 同样能用。ensure_landscape() 保留，需要时可在别处调用。
-    shell("settings put system accelerometer_rotation 0")
-    shell("settings put system user_rotation 0")
-    time.sleep(1.5)
+    _lock_portrait(1.5)
 
     # b 先启动、a 后启动 —— a 是最近任务，移动它时 b 才有资格自动填另一侧
     for spec in (b, a):
@@ -356,22 +297,6 @@ def _in_split(pkg: str) -> bool:
     return False
 
 
-def exit_split_screen() -> None:
-    """退出分屏并恢复竖屏。"""
-    global SPLIT_MODE
-    for pkg in (DEEPSEEK.pkg, CHATGPT.pkg):
-        tid = task_id_of(pkg)
-        if tid is not None:
-            shell(
-                "dumpsys activity service SystemUIService WMShell "
-                f"splitscreen exitSplitScreen {tid}"
-            )
-            time.sleep(1.5)
-            break
-    SPLIT_MODE = False
-    set_landscape(False)
-
-
 _inline_dump = True
 
 
@@ -380,7 +305,7 @@ def _dump_xml(timeout: float) -> str:
     global _inline_dump
     options = dict(capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=ADB_ENV)
     if _inline_dump:
-        r = subprocess.run([ADB, "exec-out", "uiautomator", "dump", "/dev/tty"], **options)
+        r = subprocess.run([_find_adb(), "exec-out", "uiautomator", "dump", "/dev/tty"], **options)
         data = r.stdout
         # uiautomator 在 XML 后面追加一行写入提示。半截 XML 不可用。
         start = data.find("<hierarchy")
@@ -394,11 +319,11 @@ def _dump_xml(timeout: float) -> str:
 
     # 旧设备上先确认本次写入成功，绝不在抓取失败时读取旧坐标。
     path = "/sdcard/_duel.xml"
-    r = subprocess.run([ADB, "shell", f"uiautomator dump {path}"], **options)
+    r = subprocess.run([_find_adb(), "shell", f"uiautomator dump {path}"], **options)
     if r.returncode or path not in r.stdout:
         reason = r.stderr.strip() or r.stdout.strip() or "未生成新的界面树"
         raise ValueError(f"uiautomator dump 返回 {r.returncode}，{reason[:150]}")
-    r = subprocess.run([ADB, "exec-out", "cat", path], **options)
+    r = subprocess.run([_find_adb(), "exec-out", "cat", path], **options)
     if r.returncode or not r.stdout.strip():
         raise ValueError(f"读取界面树失败，{r.stderr.strip()[:150] or '空树'}")
     return r.stdout
@@ -1093,16 +1018,6 @@ def _locate_copy_tree(
     return None
 
 
-def wait_done(
-    spec: AppSpec,
-    timeout: float = 180.0,
-    poll: float = 2.0,
-    exclude_exact: str = "",
-) -> bool:
-    """等到最新回复生成完毕。"""
-    return _wait_done_tree(spec, timeout, poll, exclude_exact) is not None
-
-
 def _poll_tree(spec: AppSpec, deadline: float) -> ET.Element:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1235,20 +1150,6 @@ def new_chat(spec: AppSpec) -> bool:
         time.sleep(2.0)
     print(f"  [new] OK")
     return True
-
-
-def copy_answer(spec: AppSpec, exclude_exact: str = "") -> bool:
-    """点「复制」按钮，把完整回答放进剪贴板。
-
-    剪贴板存的是全文，不依赖屏幕渲染范围，所以不需要滚动拼接，
-    也不会被树文本截断影响。
-
-    全屏和分屏都确认最新回复的操作行后再复制。
-
-    exclude_exact 必须传：它决定"哪条是最后一条回答"，
-    不传的话脚本自己灌的提示词会被当成回答，点到错误的按钮（踩过）。
-    """
-    return _copy_reply_preview(spec, exclude_exact) is not None
 
 
 def _copy_reply_preview(spec: AppSpec, exclude_exact: str, root: ET.Element | None = None) -> str | None:
@@ -1396,38 +1297,6 @@ def send(spec: AppSpec, root: ET.Element | None = None) -> bool:
     return True
 
 
-def verify_in_chat(spec: AppSpec) -> bool:
-    """确认当前界面确实在对话中，而不是被挤回了首页。
-
-    2026-12-09 踩过两次：
-      1. 第 1 轮 send 报 OK，但之后在空界面上滑动触发系统手势，
-         app 被挤回首页。表现为第 2 轮找不到「复制」按钮。
-      2. 用"有 >40 字文本"当判据，ChatGPT 把回答拆成 15~30 字短句，
-         全部漏掉，正常界面被误判成"没内容"，对话白跑。
-
-    所以判据改用结构特征：有输入框（占位符 desc）或有复制按钮。
-    """
-    root = dump_tree(spec=spec)
-    if find_by_desc(root, spec.pkg, spec.input_hint) is not None:
-        return True
-    if find_edittext(root, spec.pkg) is not None:
-        return True
-    if find_by_desc(root, spec.pkg, spec.done_desc) is not None:
-        return True
-    print(f"  [verify] WARN: {spec.name} 不像在对话界面（可能被挤回首页）")
-    return False
-
-
-def relay(src: AppSpec, dst: AppSpec, exclude_exact: str = "") -> bool:
-    """把 src 的回答搬到 dst：复制 -> 切 app -> 粘贴 -> 发送。
-
-    exclude_exact 用来告诉 copy_answer 哪条文本是脚本自己灌的，
-    别把它当成最新回答（否则会点到它下面那条旧回答的按钮）。
-    """
-    staged = _stage_reply(src, dst, exclude_exact)
-    return staged is not None and send(dst, staged[1])
-
-
 def _stage_reply(src: AppSpec, dst: AppSpec, exclude_exact: str,
                  ready: ET.Element | None = None) -> tuple[str, ET.Element] | None:
     """从目标编辑框校验并取回源回复全文。是否发送由主循环决定。"""
@@ -1542,58 +1411,8 @@ def clear_text() -> None:
 
 
 def send_to(spec: AppSpec, text: str) -> bool:
-    """把 text 灌进 spec 的输入框并发送。
-
-    流程：切 IME -> 点输入框 -> 灌文本 -> 找发送按钮 -> 点它 -> 恢复 IME
-    """
-    print(f"  [send] -> {spec.name}")
-
-    # 1. 切到 ADBKeyboard
-    previous_ime = shell("settings get secure default_input_method").strip()
-    set_ime(ADB_IME)
-    time.sleep(0.8)
-
-    try:
-        # 2. 找到输入框并点它（获得焦点）
-        #    必须用 _find_input（EditText -> desc -> text 前缀三级回退），
-        #    不能只用 find_edittext：DeepSeek 未聚焦时输入框是个占位符
-        #    TextView（text=「发消息或按住说话」），既不是 EditText 也没有 desc。
-        #    2026-12-09 实测 send_to 因此直接失败。
-        root = dump_tree(spec=spec)
-        box = _find_input(root, spec)
-        if box is None:
-            print(f"  [send] FAIL: 找不到 {spec.name} 的输入框")
-            return False
-        x, y = center(box)
-        tap(x, y)
-        time.sleep(1.2)
-
-        # 3. 清空残留再灌文本
-        clear_text()
-        time.sleep(0.5)
-        type_text(text)
-        time.sleep(1.5)
-
-        # 4. 找发送按钮（有字才出现）
-        root = dump_tree(spec=spec)
-        btn = find_by_desc_re(root, spec.pkg, spec.send_desc_re)
-        if btn is None:
-            print(f"  [send] FAIL: 找不到 {spec.name} 的发送按钮（文本没灌进去？）")
-            return False
-        bx, by = center(btn)
-        tap(bx, by)
-        time.sleep(1.5)
-        print(f"  [send] OK: 已发送 {len(text)} 字")
-        return True
-    finally:
-        # 5. 无论如何恢复输入法
-        if previous_ime and previous_ime != "null":
-            set_ime(previous_ime)
-
-
-# --------------------------------------------------------------------------
-# 主循环
-# --------------------------------------------------------------------------
+    """在空编辑框发送首条消息或历史抽取请求，不覆盖已有草稿。"""
+    return seed_to(spec, text, require_empty=True) and send(spec)
 
 
 def run(
@@ -1605,11 +1424,24 @@ def run(
     use_split: bool = True,
     wait_timeout: float = 180.0,
     auto_converge: bool = True,
+    *,
+    mode: str = "adb",
+    game: str = "",
+    share_topic: bool = False,
 ) -> bool:
-    print(f"主题: {topic}")
+    from pc_browser import BrowserError, BrowserSession, PreflightError
+    if mode not in ("browser", "adb"):
+        raise ValueError("运行模式无效")
+    if game:
+        import game as match
+        if game != "guess_model":
+            raise ValueError("未知的对抗游戏")
+        match.validate(max_rounds)
+        topic, use_memory, auto_converge = match.TITLE, False, False
+    print("运行模式:", "PC 网页" if mode == "browser" else "手机 ADB")
+    print("主题:", " ".join(topic.splitlines()))
     print(f"发起方: {starter.name}  轮数上限: {max_rounds}  记忆: {use_memory}  自动收尾: {auto_converge}\n")
 
-    # 录制给前端看。失败不影响对话 —— runs 内部吞掉所有异常。
     import runs as _runs
 
     rec = _runs.start(
@@ -1618,25 +1450,37 @@ def run(
         max_rounds,
         use_memory,
         auto_converge,
+        mode=mode,
     )
+    if game:
+        rec["game"] = game
     _runs.add_message(rec, "user", topic, 0)
 
     status = "failed"
     try:
-        ok = _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_split, wait_timeout,
-                               auto_converge)
+        session = BrowserSession() if mode == "browser" else nullcontext(PhoneSession(use_split))
+        with session as driver:
+            if not driver.prepare(starter, other):
+                return False
+            if game:
+                ok = match.play(driver, rec, starter, other, max_rounds, wait_timeout)
+            else:
+                ok = _run_conversation(driver, rec, topic, starter, other, max_rounds, use_memory,
+                                       wait_timeout, auto_converge, share_topic)
         if ok:
             status = "done"
         return ok
+    except BrowserError as e:
+        if isinstance(e, PreflightError):
+            rec["preflight_blocked"] = e.blocked
+        print(f"  [browser] {e}")
+        return False
     finally:
         _runs.finish(rec, status)
 
 
-def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_split, wait_timeout,
-                      auto_converge=True) -> bool:
-    import runs as _runs
+def _prepare_phone(starter: AppSpec, other: AppSpec, use_split: bool) -> bool:
 
-    # 0. 唤醒解锁 + 竖屏分屏（失败就退回全屏模式，不影响主流程）
     if not wake_and_unlock():
         print("手机未解锁，退出")
         return False
@@ -1645,21 +1489,97 @@ def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_sp
         if not enter_split_screen(starter, other):
             print("  [split] 分屏失败，改用全屏模式继续")
             exit_all_split()
-            set_landscape(False)
+            _lock_portrait(2.0)
         else:
             print("  [split] 竖屏分屏就绪\n")
     else:
         exit_all_split()
 
-    # 1. 两个 app 都开新对话
     for spec in (starter, other):
         launch(spec.pkg)
         if not new_chat(spec):
             print("新建对话失败，退出")
             return False
+    return True
 
-    # 2. 种子：把主题（+记忆）发给发起方
-    #    主题不是剪贴板来的，走 base64 广播；后续轮次才走复制/粘贴
+
+@dataclass
+class PhoneSession:
+    use_split: bool
+
+    def prepare(self, starter, other):
+        return _prepare_phone(starter, other, self.use_split)
+
+    def submit(self, spec, text, *, first=False, draft=None):
+        if not first:
+            return _send_public_text(spec, text, draft)
+        launch(spec.pkg)
+        return send_to(spec, text)
+
+    def receive(self, src, dst, timeout, prompt, closing, remaining):
+        ready = _wait_done_tree(src, timeout, 2.0, prompt)
+        if ready is None:
+            print(f"  [wait] TIMEOUT: {src.name} 超时未完成，中止")
+            return None
+        staged = _read_reply(src, dst, ready, prompt, closing, remaining)
+        if staged:
+            return (*staged, read_answer(ready, src, prompt))
+        return None
+
+
+def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
+    """用户手动恢复本地记录。在两个官网原会话一致之前不改记录、不产生新消息。"""
+    from pc_browser import BrowserError, BrowserSession
+    import runs as _runs
+
+    rec = None
+    ok = False
+    try:
+        source = _runs.get(record_id)
+        plan = _runs.resume_plan(source)
+        if len(plan["turns"]) > limit:
+            raise ValueError("总轮数上限低于本地进度")
+        print("  [恢复] 正在核对两个官网的原会话，不新建对话。")
+        with BrowserSession(headless=False) as driver:
+            extra = driver.restore(plan)
+            if extra and (not extra.strip() or contains_notes(extra)):
+                raise ValueError("无法分离官网回复中的非公开内容")
+            rec = _runs.reopen(source, extra, driver.threads, limit, auto, suggests_end=driver.recovered_vote)
+            last = rec["messages"][-1]
+            if extra:
+                print(f"  [恢复] 已从官网核对并补回第 {last['round']} 轮，不重复发送。")
+            if auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:]):
+                rec["end_reason"] = "converged"
+                print("  [恢复] 已核对双方的收尾建议，对话已收敛，不再发送。")
+                ok = True
+                return True
+            if last["round"] == limit:
+                rec["end_reason"] = "max_rounds"
+                ok = True
+                return True
+            closing = Convergence(enabled=auto, use_memory=False, share_topic=True)
+            previous = Decision(last["text"], auto and bool(last.get("suggests_end")))
+            if previous.suggests_end:
+                closing.pending = last["speaker"]
+            a, b = (CHATGPT, DEEPSEEK) if last["speaker"] == "deepseek" else (DEEPSEEK, CHATGPT)
+            start = last["round"] + 1
+            prompt = closing.next_prompt(a.name.lower(), rec["topic"], previous, start, limit, resuming=True)
+            print(f"  [恢复] 从第 {start}/{limit} 轮继续 · {a.name}，不读写记忆，不发起点评。")
+            if not driver.submit(a, prompt):
+                return False
+            ok = _continue_conversation(driver, rec, a, b, closing, prompt, start, timeout)
+            return ok
+    except (BrowserError, ValueError, OSError) as exc:
+        print(f"  [恢复] {exc}")
+        return False
+    finally:
+        if rec is not None:
+            _runs.finish(rec, "done" if ok else "failed")
+
+
+def _run_conversation(driver, rec, topic, starter, other, max_rounds, use_memory, wait_timeout,
+                      auto_converge=True, share_topic=False) -> bool:
+    # 两种模式使用相同的主题、记忆检索、收尾规则和轮数上限。
     seed_text = topic
     if use_memory:
         try:
@@ -1673,43 +1593,38 @@ def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_sp
         except ImportError:
             print("  [mem] memory.py 不存在，跳过记忆注入")
 
-    closing = Convergence(enabled=auto_converge, use_memory=use_memory)
+    closing = Convergence(enabled=auto_converge, use_memory=use_memory, share_topic=share_topic)
     rules = closing.instructions(starter.name.lower(), first=True, last=max_rounds <= 2)
     if rules:
         seed_text += "\n\n" + rules
 
-    launch(starter.pkg)
-    if not seed_to(starter, seed_text, require_empty=True):
-        print("种子灌入失败，退出")
-        return False
-    if not send(starter):
+    if not driver.submit(starter, seed_text, first=True):
         print("种子发送失败，退出")
         return False
 
-    a, b = starter, other
-    # 剔除发给当前 App 的上一条消息，以免把用户输入录为回答。
-    last_injected = seed_text
+    return _continue_conversation(driver, rec, starter, other, closing, seed_text, 1, wait_timeout)
+
+
+def _continue_conversation(driver, rec, a, b, closing, last_injected, first_round, wait_timeout):
+    import runs as _runs
+
+    topic, max_rounds, use_memory = rec["topic"], rec["max_rounds"], rec["use_memory"]
     summaries: dict[str, str] = {}
 
-    for r in range(1, max_rounds + 1):
+    for r in range(first_round, max_rounds + 1):
         print(f"\n===== 第 {r}/{max_rounds} 轮 =====")
 
         print(f"  [wait] 等 {a.name} 生成完...")
-        ready = _wait_done_tree(a, wait_timeout, 2.0, last_injected)
-        if ready is None:
-            print(f"  [wait] TIMEOUT: {a.name} 超时未完成，中止")
-            return False
-
-        staged = _read_reply(a, b, ready, last_injected, closing, max_rounds - r)
+        staged = driver.receive(a, b, wait_timeout, last_injected, closing, max_rounds - r)
         if staged is None:
             print("  [relay] 失败，中止")
             return False
 
-        pasted, editor_tree = staged
+        pasted, editor_tree, visible = staged
         speaker = a.name.lower()
         proposed_by = closing.pending
-        decision = closing.assess(speaker, pasted, read_answer(ready, a, last_injected))
-        if not decision.text.strip() or (use_memory and contains_notes(decision.text)):
+        decision = closing.assess(speaker, pasted, visible)
+        if not decision.text.strip() or ((use_memory or first_round > 1) and contains_notes(decision.text)):
             print("  [relay] 记忆和正文未能安全分离，未发送")
             if editor_tree is not None:
                 _discard_reply(b, editor_tree)
@@ -1719,10 +1634,13 @@ def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_sp
             summaries[proposed_by] = ""
         summaries[speaker] = decision.summary
         reason = "converged" if decision.converged else "max_rounds" if r == max_rounds else ""
+        # 一旦核对到完整正文，先落盘再转发。对端发送失败时也能从这一轮恢复。
+        if isinstance(getattr(driver, "threads", None), dict) and driver.threads:
+            rec["threads"] = dict(driver.threads)
+        _runs.add_message(rec, speaker, decision.text, r,
+                          suggests_end=decision.suggests_end, end_reason=reason)
         if reason:
             # 收尾和末轮只在发言端读取，没有对端草稿，也不再切 App。
-            _runs.add_message(rec, speaker, decision.text, r,
-                              suggests_end=decision.suggests_end, end_reason=reason)
             if decision.converged:
                 print(f"  [end] 双方均建议结束，对话已收敛。第 {r} 轮结束，不再转发。")
             else:
@@ -1731,13 +1649,13 @@ def _run_conversation(rec, topic, starter, other, max_rounds, use_memory, use_sp
 
         if decision.suggests_end:
             print(f"  [end] {a.name} 建议收尾，等待 {b.name} 独立判断")
-        last_injected = closing.next_prompt(b.name.lower(), topic, decision, r + 1, max_rounds)
-        if not _send_public_text(b, last_injected, editor_tree):
+        last_injected = closing.next_prompt(b.name.lower(), topic, decision, r + 1, max_rounds,
+                                           resuming=first_round > 1 and r == first_round)
+        if not driver.submit(b, last_injected, draft=editor_tree):
             return False
-        _runs.add_message(rec, speaker, decision.text, r, suggests_end=decision.suggests_end)
         a, b = b, a  # 交换角色
 
-    # 3. 用最后两次发言中附带的事实更新记忆，不再向手机补发抽取请求。
+    # 只使用最终发言的总结，避免追加抽取请求。
     if use_memory:
         try:
             import memory as _mem
@@ -1755,11 +1673,15 @@ def main() -> None:
     import config as _config
 
     cfg = _config.load()
+    if len(sys.argv) == 6 and sys.argv[1] == "--resume" and sys.argv[3] == "browser":
+        if not resume(sys.argv[2], int(sys.argv[4]), cfg["wait_timeout"], sys.argv[5] == "converge"):
+            sys.exit(1)
+        return
 
     if len(sys.argv) < 2 and not cfg.get("topic"):
         print(__doc__)
-        print("用法: python duel.py <主题> [轮数] [发起方 deepseek|chatgpt] [no-memory] [no-split] [no-converge]")
-        print("     （都不传就用 config.json 里的配置）")
+        print("用法: python duel.py <主题> [轮数] [deepseek|chatgpt] [adb|browser] [no-memory] [no-split] [no-converge]")
+        print("可选 share-topic 或 guess-model。省略的设置沿用 config.json，详见 docs/USAGE.md。")
         return
 
     # 命令行参数优先，没传的项退回 config.json。
@@ -1771,8 +1693,17 @@ def main() -> None:
     rounds, who = cfg["max_rounds"], cfg["starter"]
     use_mem, use_split = cfg["use_memory"], cfg["use_split"]
     auto_converge = cfg["auto_converge"]
+    mode = cfg["mode"]
+    game = ""
+    share_topic = False
     for arg in sys.argv[2:]:
-        if arg in ("memory", "no-memory"):
+        if arg == "guess-model":
+            game = "guess_model"
+        elif arg == "share-topic":
+            share_topic = True
+        elif arg in ("adb", "browser"):
+            mode = arg
+        elif arg in ("memory", "no-memory"):
             use_mem = arg == "memory"
         elif arg in ("split", "no-split"):
             use_split = arg == "split"
@@ -1788,7 +1719,8 @@ def main() -> None:
     other = CHATGPT if who == "deepseek" else DEEPSEEK
     if rounds < 1 or who not in ("deepseek", "chatgpt"):
         sys.exit("轮数必须为正整数，发起方必须为 deepseek 或 chatgpt")
-    if not run(topic, starter, other, rounds, use_mem, use_split, cfg["wait_timeout"], auto_converge):
+    if not run(topic, starter, other, rounds, use_mem, use_split, cfg["wait_timeout"], auto_converge,
+               mode=mode, game=game, share_topic=share_topic):
         sys.exit(1)
 
 

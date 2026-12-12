@@ -1,35 +1,23 @@
-# 第三方组件声明
+# 第三方组件与素材
 
-本仓库自身的代码（`duel.py`、`memory.py`、`runs.py`、`config.py`、`server.py`、
-`probe.py`、`test_*.py`、`web/` 下的前端代码及文档）以 **MIT 许可证**授权，
-见 [LICENSE](LICENSE)。
+[返回项目首页](README.md) · [角色署名和来源](web/assets/ATTRIBUTION.md)
 
-下面这些内容**不属于** MIT 授权范围，遵循它们自己的许可证。
+本仓库自编的 Python 代码、浏览器驱动、前端代码、测试和文档采用 [MIT 许可证](LICENSE)。下列依赖、安装包及图像保留各自的许可条款。
 
-## ADBKeyboard.apk
+## PC 网页驱动
 
-| 项 | 内容 |
-|---|---|
-| 来源 | [senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard) |
-| 许可证 | **GNU General Public License v2.0**（GPL-2.0） |
-| 许可证原文 | [上游 LICENSE](https://github.com/senzhk/ADBKeyBoard/blob/master/LICENSE) |
-| 源码 | [上游仓库](https://github.com/senzhk/ADBKeyBoard) |
-| 用途 | Android 上唯一能通过 adb 灌入中文的输入法，本项目运行时必需 |
+- [Playwright Core](https://github.com/microsoft/playwright) 采用 Apache-2.0。`playwright-core` 的版本、下载地址和完整性值见 [browser/package-lock.json](browser/package-lock.json)。
+- 执行 `npm ci --prefix browser` 后，许可证、声明和所含第三方组件清单分别位于 `browser/node_modules/playwright-core/` 的 `LICENSE`、`NOTICE` 和 `ThirdPartyNotices.txt`。
+- Google Chrome 由使用者自行安装。仓库不分发 Chrome、网站服务、账号或登录资料。
 
-本仓库只是**原样转载**这个 APK 以方便安装，未做修改。它按 GPL-2.0 的条款
-分发，与本仓库代码的 MIT 授权相互独立。
+## 手机输入法
 
-如果你希望仓库的许可关系更简单，可以把这个 APK 从仓库里删掉，改成在
-README 里引导用户自行从上游下载：
+[ADBKeyboard.apk](ADBKeyboard.apk) 是 [senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard) 的未修改安装包，按 [GNU General Public License v2.0](https://github.com/senzhk/ADBKeyBoard/blob/master/LICENSE) 分发。[源码和构建说明](https://github.com/senzhk/ADBKeyBoard) 由上游提供。
 
-```bash
-# 从上游 release 页下载后安装
-adb install keyboardservice-debug.apk
-```
+安装包用于手机 ADB 模式输入中文和多行文本。纯 PC 模式无需安装。仓库文件的 SHA-256 为 `41a8a0996d7397a2390d1ca16a75cb66c4a7bdaa89cf4e63600a4d3fb346fbbb`。
 
-## 角色立绘（web/assets/）
+## 角色与截图
 
-界面用的鲸鱼娘、龙娘立绘是网上已有的二次元形象，**不是本项目原创**，
-作者为 ZipZipPipe / 上善无形，**禁止商用**。原图不进版本库，
-处理后的头像和立绘进版本库。完整来源与授权见
-[web/assets/ATTRIBUTION.md](web/assets/ATTRIBUTION.md)。
+DeepSeek 鲸鱼娘、ChatGPT 龙娘和 Gemini 猫娘立绘来自 [ZipZipPipe](https://www.pixiv.net/users/18604994)。鲸鱼娘原型「溟月」由上善无形创作。上述素材须署名、限非商用。文档中的控制台截图也包含这些图像，转载时请保留署名。
+
+[素材清单](web/assets/ATTRIBUTION.md) 记录原图链接、处理方式、各作品授权说明及 logo 来源。运行控制台直接使用已生成的 PNG，只有维护者重建立绘与头像时才需要另装 [Pillow](https://github.com/python-pillow/Pillow)。

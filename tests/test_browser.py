@@ -1,0 +1,501 @@
+"""PC 驱动和本地 HTTP 接口。默认离线，BFFD_CHROME_TESTS=1 可在本机运行断网 Chrome。"""
+import http.client
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+from contextlib import closing, redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import config
+import duel
+import memory
+import pc_browser
+import runs
+import server
+from tests.fixtures import BrowserCase, FACTS, LINKS, READY, legacy
+
+
+class BrowserTests(BrowserCase):
+    def test_only_starting_a_new_run_can_request_draft_cleanup(self):
+        browser = pc_browser.BrowserSession(headless=False)
+        with patch.object(browser, "request", return_value={"sites":READY}) as wire, \
+                patch.dict(os.environ, BFFD_UI_BROWSER="1"), redirect_stdout(io.StringIO()):
+            browser.inspect()
+            browser.prepare()
+            browser.prepare(histories=LINKS)
+            browser.prepare(duel.DEEPSEEK,duel.CHATGPT)
+            browser.prepare(duel.CHATGPT,duel.DEEPSEEK)
+            with patch.dict(os.environ, BFFD_UI_BROWSER="0"):
+                browser.prepare(duel.DEEPSEEK,duel.CHATGPT)
+        self.assertEqual([call.kwargs["newRun"] for call in wire.call_args_list],
+                         [False,False,False,True,True,False])
+
+    def test_finished_task_releases_only_its_own_log_pipe(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                output = {"stdout":subprocess.DEVNULL, "stderr":subprocess.PIPE} if shared else {
+                    "stdout":subprocess.PIPE, "stderr":subprocess.STDOUT}
+                with subprocess.Popen([sys.executable,"-c","import sys; print('finished', file=sys.stderr)"],
+                                      text=True, encoding="utf-8", **output) as proc:
+                    log = []
+                    server._reader(proc,log)
+                    self.assertEqual(log,["finished"])
+                    self.assertTrue((proc.stderr if shared else proc.stdout).closed)
+
+    def test_pc_cli_and_phone_override(self):
+        for extra, expected in [([], "browser"), (["adb"], "adb")]:
+            with patch.object(sys, "argv", ["duel.py", "主题", *extra]), patch.object(duel, "run") as run:
+                duel.main()
+                self.assertEqual(run.call_args.kwargs["mode"], expected)
+        self.assertEqual(config.get("mode"), "browser")
+
+    def test_legacy_and_validation(self):
+        config.CONFIG_FILE.write_text('{"max_rounds": 8}', encoding="utf-8")
+        self.assertEqual(config.get("mode"), "adb")
+        self.assertFalse(pc_browser.BrowserSession().headless)
+        config.save({"browser_headless": True})
+        self.assertTrue(pc_browser.BrowserSession().headless)
+        for invalid in [{"mode": "chrome"}, {"mode": False}, {"browser_headless": 1}]:
+            with self.assertRaises(ValueError):
+                config.save(invalid)
+        self.assertEqual(config.get("max_rounds"), 8)
+
+    def test_non_provider_urls_cannot_be_opened(self):
+        for bad in [None, 42, "http://chatgpt.com/c/abc", "https://chatgpt.com:9000/c/abc",
+                    "https://chatgpt.com@host.test/c/abc", "https://example.org/c/abc",
+                    "https://chatgpt.com/share/abc", "https://chatgpt.com/c/..", LINKS["deepseek"]]:
+            with self.subTest(url=bad), self.assertRaises(ValueError):
+                pc_browser.history_url("chatgpt", bad)
+        self.assertEqual(pc_browser.checked_histories({k: v + "/?private=1#frag" for k, v in LINKS.items()}), LINKS)
+
+    def test_login_only_opens_official_sites_in_own_profile(self):
+        sites = [(key, home + "/", pc_browser.PROFILE) for key, (_, home, _) in pc_browser.SITES.items()]
+        sites.append(("gemini", "https://gemini.google.com/app", pc_browser.GEMINI_PROFILE))
+        self.assertNotEqual(pc_browser.PROFILE, pc_browser.GEMINI_PROFILE)
+        with patch.object(pc_browser, "chrome_path", return_value="chrome"), \
+                patch.object(pc_browser, "BrowserSession", side_effect=AssertionError("登录不接管 Chrome")), \
+                patch.object(pc_browser.subprocess, "Popen") as popen:
+            for key, url, profile in sites:
+                pc_browser.open_login(key)
+                argv = popen.call_args.args[0]
+                self.assertIn("--user-data-dir=" + str(profile), argv)
+                self.assertEqual(argv[-1], url)
+                self.assertNotRegex(" ".join(argv), "remote-debugging|automation|headless")
+            self.assertRaises(ValueError, pc_browser.open_login, "https://example.org")
+            self.assertEqual(popen.call_count, 3)
+
+    def test_preflight_stops_before_seed_or_send(self):
+        for status, message in [("login", "请登录"), ("draft", "有未发送的文字")]:
+            blocked = {**READY, "chatgpt": {"status": status, "message": message}}
+            out = io.StringIO()
+            with self.subTest(status=status), patch.object(pc_browser.BrowserSession, "__enter__", lambda s: s), \
+                    patch.object(pc_browser.BrowserSession, "inspect", return_value=blocked), \
+                    patch.object(pc_browser.BrowserSession, "submit") as send, \
+                    patch.object(memory, "build_seed") as seed, redirect_stdout(out):
+                self.assertFalse(duel.run("测试", duel.DEEPSEEK, duel.CHATGPT, mode="browser"))
+                send.assert_not_called()
+                seed.assert_not_called()
+                rec = runs.load_all()[0]
+                self.assertEqual((rec["mode"], rec["status"], len(rec["messages"])), ("browser", "failed", 1))
+                self.assertEqual(rec["preflight_blocked"], {"chatgpt": message})
+                self.assertIn("ChatGPT · " + message, out.getvalue())
+                self.assertIn("未发送任何消息", out.getvalue())
+                if status == "draft":
+                    self.assertIn("专用 Chrome", out.getvalue())
+                    self.assertNotIn("检查连接", out.getvalue())
+
+    def test_failed_first_send_is_not_an_unsent_preflight(self):
+        with patch.object(pc_browser, "BrowserSession") as session:
+            driver = session.return_value.__enter__.return_value
+            driver.submit.side_effect = pc_browser.BrowserError("发送结果不明")
+            self.assertFalse(duel.run("测试", duel.DEEPSEEK, duel.CHATGPT, use_memory=False, mode="browser"))
+        self.assertNotIn("preflight_blocked", runs.load_all()[0])
+        driver.submit.assert_called_once()
+
+    def test_init_does_not_overwrite_on_partial_extraction(self):
+        with patch.object(pc_browser, "BrowserSession") as session, patch.object(memory, "save_facts") as save:
+            driver = session.return_value.__enter__.return_value
+            driver.request.side_effect = [{}, {"text": FACTS}, {}, {"text": "无有效结果"}]
+            with self.assertRaises(pc_browser.BrowserError):
+                pc_browser.init_memory(LINKS, 10)
+            save.assert_not_called()
+
+    def test_memory_cli_never_falls_back_to_phone(self):
+        for cmd in ("init", "extract"):
+            with patch.object(sys, "argv", ["memory.py", cmd]), self.assertRaises(SystemExit):
+                memory.main()
+        with patch.object(sys, "argv", ["memory.py", "init", LINKS["chatgpt"], LINKS["deepseek"]]), \
+                patch.object(pc_browser, "init_memory") as init:
+            memory.main()
+            init.assert_called_once_with(LINKS, 180)
+
+
+class BrowserServerTests(BrowserCase):
+    def setUp(self):
+        super().setUp()
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.port = httpd.server_port
+        threading.Thread(target=httpd.serve_forever, args=(.02,), daemon=True).start()
+
+    def call(self, path, payload=None, *, expected=200, **headers):
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+            body = json.dumps(payload) if payload is not None else None
+            conn.request("POST" if body else "GET", path, body, {"Content-Type": "application/json", **headers})
+            response = conn.getresponse()
+            data = json.loads(response.read())
+            self.assertEqual(response.status, expected, (path, data))
+            return data
+
+    def test_state_and_control_without_phone(self):
+        self.assertIsNone(self.call("/api/state")["device"])
+        with patch.object(pc_browser, "BrowserSession") as session:
+            window = session.return_value.__enter__.return_value
+            window.inspect.return_value = READY
+            self.call("/api/browser/login", {"site": "chatgpt"})
+            self.call("/api/browser/login", {"site": "other"}, expected=400)
+            self.assertEqual(self.call("/api/browser/check", {})["sites"], READY)
+            state = self.call("/api/state")["browser"]
+            self.assertEqual(state["sites"], READY)
+            self.assertTrue(state["window_open"])
+            self.call("/api/browser/close", {})
+            self.assertFalse(self.call("/api/state")["browser"]["window_open"])
+        with patch.object(server, "start_job", return_value={"ok": True}) as start:
+            self.call("/api/start", {"topic": "周日见"})
+            self.assertIn("browser", start.call_args.args[0])
+            self.assertEqual(start.call_args.kwargs["mode"], "browser")
+            self.call("/api/memory/init", {"histories": LINKS})
+            self.assertEqual(start.call_args.args[0], ["pc_browser.py", "init", LINKS["chatgpt"], LINKS["deepseek"]])
+            self.assertEqual(start.call_args.kwargs["mode"], "browser")
+
+    def make_history(self, status="failed", rid="20261213-000001-000001"):
+        r = {"id":rid, "topic":"同题", "mode":"browser", "started":"2026-12-13 00:00:01",
+             "ended":"2026-12-13 00:00:11", "status":status, "starter":"deepseek",
+             "messages":[{"round":0, "speaker":"user", "text":"同题"}]}
+        runs._write(r, strict=True)
+        public = next(x for x in self.call("/api/state")["runs"] if x["id"] == rid)
+        return r, {"id":rid, "revision":public["revision"]}
+
+    def test_single_history_get_rejects_extra_path_components(self):
+        record, _ = self.make_history()
+        rid = record["id"]
+        self.assertEqual(self.call("/api/runs/" + rid), record)
+        self.call("/api/runs/other/" + rid, expected=404)
+
+    def test_prune_keeps_unrelated_files_active_and_just_resumed_records(self):
+        current, _ = self.make_history("running", "20261210-000001")
+        other, _ = self.make_history("running", "20261210-000002")
+        old, _ = self.make_history("done", "20261210-000003")
+        recent, _ = self.make_history("stopped", "20261210-000004")
+        foreign = runs.RUNS_DIR / "000-backup.json"
+        foreign.write_bytes(b"{}")
+        with patch.object(runs, "KEEP", 2):
+            runs.finish(current, "done")
+        self.assertTrue(foreign.is_file())
+        self.assertEqual(runs.get(other["id"]), other)
+        self.assertEqual(runs.get(current["id"]), current)
+        self.assertEqual(runs.get(recent["id"]), recent)
+        self.assertIsNone(runs.get(old["id"]))
+
+    def test_delete_one_local_history_by_revision_and_detach_only_its_log(self):
+        first, body = self.make_history()
+        other, other_body = self.make_history("done", "20000101-010101")
+        saved = runs._path(other["id"]).read_bytes()
+        backup = runs.RUNS_DIR / ".before-resume" / (first["id"] + "-old.json")
+        backup.parent.mkdir()
+        backup.write_bytes(b"keep")
+        marker = memory.MEMORY_DIR / "keep.txt"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_bytes(b"keep")
+        with patch.dict(server._job,record_id=other["id"],log=["另一局"],run_id="另一局"), \
+                patch.object(server,"_visible_session",side_effect=AssertionError("不能打开网页")), \
+                patch.object(server,"start_job",side_effect=AssertionError("不能发起任务")):
+            self.assertEqual(self.call("/api/runs/delete", body), {"ok": True})
+            self.assertEqual(server.job_state()["log"], ["另一局"])
+            self.assertIsNone(runs.get(first["id"]))
+            self.call("/api/runs/" + first["id"], expected=404)
+            self.call("/api/runs/delete", body, expected=404)
+            self.assertEqual(runs._path(other["id"]).read_bytes(), saved)
+            self.call("/api/runs/delete", other_body)
+            self.assertEqual(server.job_state()["log"], [])
+            self.assertFalse(server.job_state()["record_id"])
+            self.assertFalse(server.job_state()["label"])
+        self.assertEqual(runs.load_all(),[])
+        self.assertEqual(marker.read_bytes(),b"keep")
+        self.assertEqual(backup.read_bytes(),b"keep")
+
+    def test_delete_rejects_invalid_target_changed_record_and_active_job(self):
+        record, body = self.make_history("stopped")
+        api = "/api/runs/delete"
+        for payload in ({}, {"id":record["id"]}, {**body,"id":"../20261213-000001"},
+                        {**body,"id":42}, {**body,"path":"arbitrary"}, {**body,"revision":123}):
+            self.call(api, payload, expected=400)
+        self.call(api, body,Origin="https://invalid.test", expected=403)
+        for patching in [patch.object(server,"_checking",True),
+                         patch.dict(server._job,record_id=record["id"],proc=Mock(poll=lambda:None)),
+                         patch.dict(server._job,record_id=record["id"],review=True)]:
+            with patching:
+                self.call(api, body, expected=409)
+        self.assertEqual(runs.get(record["id"]),record)
+        record["review"] = {"status":"done","text":"刚更新的点评"}
+        runs._write(record)
+        self.call(api, body, expected=409)
+        self.assertEqual(runs.get(record["id"]),record)
+        live, current = self.make_history("running")
+        self.call(api, current, expected=409)
+        self.assertEqual(runs.get(live["id"]),live)
+
+    def test_delete_disk_failure_does_not_reset_log_or_remove_record(self):
+        record,body = self.make_history()
+        with patch.dict(server._job, record_id=record["id"],log=["保留"]), \
+                patch.object(Path,"unlink",side_effect=PermissionError("private path")):
+            reply = self.call("/api/runs/delete", body, expected=500)
+            self.assertFalse(reply["ok"])
+            self.assertNotIn("private path",str(reply))
+            self.assertEqual(server.job_state()["log"],["保留"])
+        self.assertEqual(runs.get(record["id"]),record)
+
+    def legacy_selection(self):
+        rec = legacy()
+        runs._write(rec, strict=True)
+        return rec, {"id": rec["id"], "ended": rec["ended"], "messages": 3}
+
+    def test_sync_api_uses_local_record_without_starting_or_sending(self):
+        rec, body = self.legacy_selection()
+        config.save({"browser_headless":False,"use_memory":True,"gemini_review":True})
+        before = config.load()
+        self.call("/api/runs/sync", body, expected=409)
+        window = Mock()
+        window.sync.return_value = {"extra":"补回的回复","threads":{"deepseek":"1"*64,"chatgpt":"2"*64}}
+        with patch.object(server,"_browser_window",window), \
+                patch.object(server,"start_job",side_effect=AssertionError("任务不应启动")):
+            for update in [{"id":"../fake"},{"ended":"bad"},{"messages":2},{"extra":"伪造的回复"}]:
+                self.call("/api/runs/sync", {**body,**update}, expected=400)
+            with patch.object(server,"_checking",True):
+                self.call("/api/runs/sync", body, expected=409)
+            window.sync.assert_not_called()
+            self.assertEqual(self.call("/api/runs/sync", body), {"ok": True, "recovered": 2})
+            window.sync.assert_called_once_with(runs.resume_plan(rec))
+            self.assertEqual(self.call("/api/state")["runs"][0]["messages"][2]["text"], "补回的回复")
+            window.submit.assert_not_called()
+            window.restore.assert_not_called()
+            self.assertFalse(server._checking)
+            self.assertEqual(before,config.load())
+
+    def test_sync_error_never_overwrites_record_or_blocks_later_tasks(self):
+        rec, body = self.legacy_selection()
+        window = Mock()
+        window.sync.side_effect = pc_browser.BrowserError("内容不匹配")
+        with patch.object(server,"_browser_window",window):
+            reply = self.call("/api/runs/sync", body, expected=400)
+            self.assertIn("不匹配",reply["error"])
+            self.assertFalse(server._checking)
+            self.assertEqual(runs.get(rec["id"]),rec)
+            self.assertFalse(server._busy())
+
+    def test_resume_api_requires_active_visible_original_window_and_current_record(self):
+        rec, body = self.legacy_selection()
+        config.save({"max_rounds":10,"auto_converge":True,"use_memory":True,"gemini_review":True})
+        body.update(mode="browser", max_rounds=10, auto_converge=True)
+        with patch.object(server,"start_job",return_value={"ok":True}) as job:
+            self.call("/api/resume", body, expected=409)
+            with patch.object(server,"_browser_window", Mock()):
+                for patch_data in ({"id":"../fake"},{"id":"bad"},{"messages":2},{"mode":"adb"},
+                                   {"max_rounds":11},{"auto_converge":False},{"ended":"changed"}):
+                    self.call("/api/resume", {**body,**patch_data}, expected=400)
+                job.assert_not_called()
+                self.assertTrue(self.call("/api/resume", body)["ok"])
+                args = job.call_args
+                self.assertEqual(args.args[0],["duel.py","--resume",rec["id"],"browser","10","converge"])
+                self.assertEqual(args.kwargs["resume_id"],rec["id"])
+                self.assertFalse(args.kwargs.get("review"))
+                self.assertTrue(config.get("gemini_review"))
+                self.assertTrue(config.get("use_memory"))
+                rec["status"] = "done"
+                runs._write(rec)
+                self.call("/api/resume", body, expected=400)
+                self.assertEqual(job.call_count,1)
+
+    def test_resume_cannot_launch_new_browser_and_tracks_original_id(self):
+        with patch.object(server,"_visible_session",side_effect=AssertionError("new session")), \
+                patch.object(pc_browser,"setup_problem",return_value=""), \
+                patch.object(server.subprocess,"Popen") as popen, patch.object(server,"_reader"):
+            kw = dict(mode="browser",resume_id="20000101-010101")
+            self.assertFalse(server.start_job(["duel.py"],"恢复",**kw)["ok"])
+            popen.assert_not_called()
+            with patch.object(server,"_browser_window",Mock()):
+                self.assertTrue(server.start_job(["duel.py"],"恢复",**kw)["ok"])
+            self.assertEqual(server._job["record_id"],kw["resume_id"])
+            self.assertEqual(popen.call_args.kwargs["env"]["BFFD_RUN_ID"],kw["resume_id"])
+            self.assertFalse(server._job["review"])
+
+    def test_gemini_is_optional_and_only_builds_drafts(self):
+        self.assertFalse(config.get("gemini_review"))
+        with patch.object(server, "start_job") as start, patch.object(pc_browser, "BrowserSession") as session:
+            window = session.return_value.__enter__.return_value
+            window.gemini.return_value = {"site": {"status": "ready", "message": "测试"}}
+            self.assertEqual(self.call("/api/gemini/check", {})["site"]["status"], "ready")
+            self.assertIsNone(server._browser_window)
+            self.assertEqual(self.call("/api/state")["browser"]["sites"], {})
+            window.gemini.return_value = {"text": "题目｜假如影子要请假，路灯可以帮忙打卡吗？"}
+            body = {"web_search": False, "use_memory": False}
+            out = self.call("/api/gemini/topics", body)
+            self.assertEqual(len(out["topics"]), 1)
+            self.call("/api/gemini/topics", body, expected=429)
+            self.assertEqual(window.gemini.call_count, 2)
+            self.assertFalse(start.called)
+            self.assertEqual(runs.load_all(), [])
+            self.call("/api/gemini/close", {})
+            self.assertFalse(self.call("/api/state")["gemini"]["window_open"])
+
+    def test_editable_topic_shares_rules_without_changing_rounds_or_default_memory(self):
+        with patch.object(server, "start_job", return_value={"ok":True}) as start:
+            self.call("/api/start", {"topic":"吃掉星期三", "share_topic":True, "use_memory":False})
+            args = start.call_args.args[0]
+            self.assertIn("share-topic",args)
+            self.assertNotIn("guess-model",args)
+            self.assertIn("no-memory",args)
+            self.assertEqual(args[1:3],["吃掉星期三","5"])
+            self.assertTrue(config.get("use_memory"))
+
+    def test_stale_page_cannot_enable_review_via_start(self):
+        with patch.object(server, "start_job", return_value={"ok":True}) as start:
+            for on in (True, False):
+                config.save({"gemini_review":on})
+                self.call("/api/start", {"topic":"盲盒", "gemini_review":not on}, expected=400)
+                start.assert_not_called()
+                self.call("/api/start", {"topic":"盲盒","gemini_review":on})
+                self.assertIs(start.call_args.kwargs['review'],on)
+                start.reset_mock()
+
+    def test_login_never_automates_google_signin(self):
+        with patch.object(pc_browser, "open_login") as login, patch.object(pc_browser, "BrowserSession") as session:
+            login.return_value.poll.return_value = None
+            self.assertTrue(self.call("/api/gemini/login", {})["ok"])
+            login.assert_called_once_with("gemini")
+            self.call("/api/gemini/check", {}, expected=400)
+            self.call("/api/gemini/login", {}, expected=409)
+            self.call("/api/gemini/ask", {"text":"任意内容"}, expected=404)
+            session.assert_not_called()
+
+    def test_blind_game_is_explicit_and_overrides_private_settings(self):
+        with patch.object(server, "start_job", return_value={"ok":True}) as start:
+            for bad in [{"game":"other"}, {"game":"guess_model","exchanges":True}, {"game":"guess_model","exchanges":0}]:
+                self.call("/api/start", bad, expected=400)
+            start.assert_not_called()
+            self.call("/api/start", {"game":"guess_model","topic":"不要泄露", "exchanges":2})
+            argv = start.call_args.args[0]
+            self.assertNotIn("不要泄露", argv)
+            for arg in ("6", "no-memory", "no-converge", "guess-model"):
+                self.assertIn(arg, argv)
+            self.assertTrue(config.get("use_memory"))
+            self.assertTrue(config.get("auto_converge"))
+
+    def test_review_runs_once_only_after_success_and_never_erases_conversation(self):
+        for status, fail in [("stopped", False), ("failed", False), ("done", True), ("done", False)]:
+            with self.subTest(status=status,fail=fail), patch.object(pc_browser, "BrowserSession") as session:
+                record = runs.start("给影子批假", "chatgpt", 1, False, mode="browser")
+                runs.add_message(record,"chatgpt","路灯来代班。",1,end_reason="max_rounds")
+                runs.finish(record,status)
+                proc = Mock(stdout=io.StringIO(),returncode=0 if status == "done" else 1)
+                window = session.return_value.__enter__.return_value
+                window.gemini.return_value = {"text":"最妙的地方，是路灯居然也要打卡上班。"}
+                if fail:
+                    window.gemini.side_effect = pc_browser.BrowserError("测试错误")
+                with patch.dict(server._job,proc=proc, mode="browser",record_id=record["id"],
+                                review=True,stopped=status=="stopped"):
+                    server._reader(proc,server._job["log"])
+                    server._reader(proc,server._job["log"])
+                self.assertEqual(window.gemini.call_count,int(status=="done"))
+                saved = runs.load_all()[0]
+                self.assertEqual(saved["status"],status)
+                self.assertEqual(saved["messages"],record["messages"])
+                if status == "done":
+                    self.assertEqual(saved["review"]["status"],"failed" if fail else "done")
+                else:
+                    self.assertNotIn("review",saved)
+                server._close_cat()
+
+    def test_bad_history_and_stale_mode_blocked(self):
+        with patch.object(server, "start_job") as start:
+            for payload in [{}, {"histories": {"chatgpt": LINKS["chatgpt"]}},
+                            {"mode": "adb", "histories": LINKS}, {"histories": {**LINKS, "deepseek": "标题"}}]:
+                self.call("/api/memory/init", payload, expected=400)
+            start.assert_not_called()
+
+    def test_connection_check_exposes_verification_until_final_state(self):
+        waiting = {**READY, "chatgpt": {"status": "verifying", "message": "等待验证"}}
+        observed = []
+
+        def inspect(*, progress=None):
+            if progress:
+                progress(waiting)
+            observed.append(self.call("/api/state")["browser"])
+            return READY
+
+        with patch.object(server, "_visible_session") as session:
+            session.return_value.inspect.side_effect = inspect
+            self.call("/api/browser/check", {})
+        self.assertTrue(observed[0]["checking"])
+        self.assertEqual(observed[0]["sites"], waiting)
+        after = self.call("/api/state")["browser"]
+        self.assertFalse(after["checking"])
+        self.assertEqual(after["sites"], READY)
+
+    def test_later_window_close_cannot_erase_completed_check_response(self):
+        expected = {key: {"status": "ready", "message": "已就绪"} for key in LINKS}
+        with patch.object(pc_browser, "BrowserSession") as session:
+            session.return_value.__enter__.return_value.inspect.return_value = expected.copy()
+            result = server.browser_action("check", {})
+            server.browser_action("close", {})
+        self.assertEqual(result["sites"], expected)
+        self.assertEqual(server._browser_sites, {})
+
+    def test_browser_events_stay_out_of_logs_and_crash_clears_pending_checks(self):
+        waiting = {**READY, "chatgpt": {"status": "verifying", "message": "等待验证"}}
+        for code, sites in [(0, READY), (1, waiting)]:
+            record, _ = self.make_history("running" if code else "done")
+            proc = Mock(stdout=[pc_browser.STATE_PREFIX + json.dumps(sites), "对话开始\n"], returncode=code)
+            log = []
+            proc.poll.return_value = code  # 已退出，但日志和最终历史还未处理
+            with patch.dict(server._job, mode="browser", proc=proc, record_id=record["id"]):
+                self.assertTrue(server.job_state()["running"])
+                self.assertTrue(server._busy())
+                server._reader(proc, log)
+                self.assertFalse(server.job_state()["running"])
+                self.assertFalse(server._busy())
+            self.assertEqual(log, ["对话开始"])
+            self.assertEqual(server._browser_sites, {} if code else READY)
+            self.assertEqual(runs.get(record["id"])["status"], "failed" if code else "done")
+
+    def test_wrong_origin_and_host_blocked(self):
+        self.call("/api/state", Origin="https://other.invalid", expected=403)
+        self.call("/api/state", Host="other.invalid", expected=403)
+        self.call("/api/browser/login", {"site": "chatgpt"}, Origin="null", expected=403)
+        self.call("/.bffd-browser/Default/Cookies", expected=404)
+
+    def test_concurrent_operations_are_excluded(self):
+        with patch.object(server, "_checking", True):
+            self.call("/api/config", {"mode": "adb"}, expected=409)
+            self.assertFalse(self.call("/api/start", {"topic": "重入"})["ok"])
+            self.assertFalse(self.call("/api/browser/login", {"site": "chatgpt"})["ok"])
+            self.assertFalse(self.call("/api/browser/check", {})["ok"])
+            self.assertFalse(self.call("/api/browser/close", {})["ok"])
+        self.assertEqual(config.get("mode"), "browser")
+
+    def test_no_ime_during_start_stop(self):
+        config.save({"browser_headless": True})
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.object(pc_browser, "setup_problem", return_value=""), \
+                patch.object(server.subprocess, "Popen", return_value=proc), patch.object(server, "_reader"):
+            self.assertTrue(server.start_job(["duel.py", "测试", "browser"], "测试", mode="browser")["ok"])
+            self.assertEqual(server._job["original_ime"], "")
+            self.call("/api/config", {"browser_headless": not config.get("browser_headless")}, expected=409)
+            self.assertTrue(server.stop_job()["ok"])
+            proc.terminate.assert_called_once()

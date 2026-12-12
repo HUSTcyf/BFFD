@@ -7,7 +7,6 @@
     python probe.py dump <pkg> [out.xml]     # 拉一棵树并按 package 过滤摘要
     python probe.py watch <pkg> [次数]        # 连续拉树，找变化的节点（用来抓"停止生成"按钮）
 """
-import re
 import sys
 import time
 import xml.etree.ElementTree as ET

@@ -1,17 +1,10 @@
-"""把下载的立绘处理成前端要的三种素材。
+"""从本地白底原图生成鲸鱼娘、龙娘的页面立绘和头像。
 
-输入是白底全身立绘（moegirl 上的原图），前端需要：
-  1. 头像     —— 裁到脸部，透明底，圆形显示时不会带白边
-  2. 立绘装饰 —— 全身，去白底，PNG 带 alpha
-  3. 缩略图   —— 给历史列表用的小图
-
-去白底用「泛洪填充」而不是「颜色阈值」：阈值会把角色身上的白色
-（龙娘的礼服、鲸鱼娘的女仆围裙）一起抠掉。泛洪只从四角出发，
-碰到非白就停，所以只有真正连到边缘的背景被去掉。
+只移除从边界连通的白色背景，保留礼服与围裙等白色细节。
+输入文件和署名要求见同目录的 ATTRIBUTION.md。
 """
 from __future__ import annotations
 
-import sys
 from collections import deque
 from pathlib import Path
 
@@ -111,12 +104,6 @@ def build(src: str, tag: str, face_box: tuple[float, float, float, float]) -> No
     avatar = _circle(face).resize((512, 512), Image.LANCZOS)
     avatar.save(ASSETS / f"{tag}_avatar.png", optimize=True)
     print(f"[{tag}] 头像 {avatar.size} -> {tag}_avatar.png")
-
-    # 3. 缩略图：立绘缩到 256 高
-    thumb = cut.copy()
-    thumb.thumbnail((256, 256), Image.LANCZOS)
-    thumb.save(ASSETS / f"{tag}_thumb.png", optimize=True)
-    print(f"[{tag}] 缩略 {thumb.size} -> {tag}_thumb.png")
 
 
 if __name__ == "__main__":

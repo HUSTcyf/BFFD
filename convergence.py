@@ -50,6 +50,7 @@ class Convergence:
     use_memory: bool = False
     # 每次运行、每一方的标记均不同，转述对方的话和历史标记都不计票。
     token: str = field(default_factory=lambda: secrets.token_hex(2).upper())
+    share_topic: bool = False
     pending: str = field(default="", init=False)
 
     def marker(self, speaker: str, *, summary_only: bool = False) -> str:
@@ -84,14 +85,19 @@ class Convergence:
             rules.append("标记必须独占末行。")
         return "".join(rules)
 
-    def next_prompt(self, speaker: str, topic: str, reply: Decision, round_no: int, limit: int) -> str:
+    def next_prompt(self, speaker: str, topic: str, reply: Decision, round_no: int, limit: int,
+                    *, resuming: bool = False) -> str:
         """首次给第二方补上主题。轮到同一方再发言要隔两轮。"""
-        first = round_no == 2
+        first = round_no == 2 or resuming
         rules = self.instructions(speaker, first=first, last=round_no + 2 > limit)
         context = []
+        if resuming:
+            context.append("【恢复对话】沿用本会话继续讨论，不要重复以前的回答。"
+                           "从现在起只遵守本次收尾约定，不再附加记忆或旧标记。")
+        if first and (rules or self.share_topic):
+            # 即使关闭记忆和自动收尾，后手也要知道原题里的游戏规则。
+            context.append(f"【本轮主题】{topic}")
         if rules:
-            if first:
-                context.append(f"【本轮主题】{topic}")
             context.append(rules)
         if reply.suggests_end:
             reminder = "【对方建议收尾】请独立复核，若还有实质问题就继续讨论。"
