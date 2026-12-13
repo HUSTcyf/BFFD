@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=20" },
-  "dependencies": {
+  "devDependencies": {
     "playwright-core": "1.66.0"
   },
   "scripts": {
-    "test": "node --test test/chat.test.mjs test/connection.test.mjs test/resume.test.mjs test/ui.test.mjs"
+    "test": "node --test test/chat.test.mjs test/connection.test.mjs test/resume.test.mjs test/ui.test.mjs test/extension.test.mjs test/channel.test.mjs"
   }
 }

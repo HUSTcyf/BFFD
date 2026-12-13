@@ -1,4 +1,4 @@
-/* 本地控制台。任务期间轮询，空闲时仅在用户操作或切回专用窗口后更新。 */
+/* 本地控制台。任务期间轮询，空闲时仅在用户操作或切回控制台后更新。 */
 (() => {
   'use strict';
 
@@ -19,6 +19,7 @@
     starting: null, // /api/start 已受理，但子进程还没有写出新记录
     composeDraft: location.hash === '#new', // 重置后的空白页可刷新
     pollTimer: null,
+    disconnected: false,
     logView: 'hidden', // hidden | collapsed | open
     action: '',
     syncNote: null,
@@ -56,12 +57,15 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
   }
 
+  const connectionError = '无法连接 BFFD 本地服务，请确认 python server.py 正在运行，端口与当前页面一致。';
   async function api(path, body) {
     const opt = body
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : undefined;
-    const r = await fetch(path, opt);
-    const data = await r.json().catch(() => ({ error: '返回不是 JSON' }));
+    const r = await fetch(path, opt).catch(() => { throw new Error(connectionError); });
+    const data = await r.json().catch(() => null);
+    if (!data || typeof data !== 'object' || Array.isArray(data))
+      throw new Error('BFFD 响应不完整，请核对当前状态后再操作。');
     if (!r.ok || data.ok === false) {
       throw new Error(data.error || `HTTP ${r.status}`);
     }
@@ -90,6 +94,7 @@
       const state = await api('/api/state');
       if (request < applied) return;
       applied = request;
+      S.disconnected = false;
       // 只在任务开始时自动展开，轮询时保留用户的收起或清空操作。
       if (state.job?.running && !S.state?.job?.running) S.logView = 'open';
       if (!S.state && state.job?.running) {
@@ -114,10 +119,16 @@
       S.state = state;
       renderAll({ configChanged, runsChanged, memoryChanged });
       if (S.state.job?.running || S.state.browser?.checking || S.state.gemini?.phase ||
-          S.state.gemini?.manual || S.action === 'check' || S.action.startsWith('gemini-')) startPolling();
+          S.action === 'check' || S.action.startsWith('gemini-')) startPolling();
       else stopPolling();
     } catch (e) {
-      if (request >= applied) toast('读状态失败：' + e.message, 'err');
+      if (request < applied) return;
+      if (e.message !== connectionError) return toast('读状态失败：' + e.message, 'err');
+      applied = request;
+      if (!S.disconnected) toast(connectionError, 'err');
+      S.disconnected = true;
+      renderConnection();
+      startPolling(); // 只重试读取本地状态，绝不重放登录、出题或发送请求。
     }
   }
 
@@ -160,7 +171,7 @@
     const restricted = Object.values(sites).some(s => ['challenge', 'forbidden'].includes(s.status));
     const checking = browser?.checking || S.action === 'check' ||
       (web && job?.running && job.mode === 'browser' && (!Object.keys(sites).length || verifying));
-    const locked = !!(job?.running || S.action || checking || !config || S.state?.gemini?.phase);
+    const locked = !!(S.disconnected || job?.running || S.action || checking || !config || S.state?.gemini?.phase);
     const ready = Object.keys(SPEAKER).filter((k) => sites[k]?.status === 'ready').length;
     const onlyDraft = !browser?.setup && ready < 2 && Object.keys(SPEAKER).every(k =>
       sites[k]?.status === 'ready' || (sites[k]?.status === 'draft' && !sites[k].history));
@@ -169,16 +180,27 @@
       b.classList.toggle('is-on', active);
       b.setAttribute('aria-pressed', String(active));
     }
-    document.querySelectorAll('#cfgMode button, #browserPanel button, #cfgHeadless, #startBtn, #initMemBtn, #refreshSharedBtn, #resetChatBtn')
+    document.querySelectorAll('#cfgMode button, #browserPanel button, #startBtn, #initMemBtn, #refreshSharedBtn, #resetChatBtn')
       .forEach(b => { b.disabled = locked; });
     for (const button of document.querySelectorAll('.hist-delete'))
       button.disabled = !!(S.action || browser?.checking || (job?.running && job.record_id === button.dataset.delete));
     renderGemini(locked);
     renderResume(locked);
+    if (S.disconnected) {
+      $('modeDesc').textContent = '本地服务断开，暂时无法确认窗口状态。';
+      const device = $('device');
+      device.classList.remove('is-on');
+      device.classList.add('is-off');
+      device.querySelector('.device-text').textContent = '本地服务断开';
+      device.querySelector('.device-serial').textContent = '重连中';
+      device.title = $('webNotice').textContent = connectionError;
+      return;
+    }
     $('browserPanel').hidden = !web;
     $('splitToggle').hidden = $('splitHint').hidden = web;
-    $('modeDesc').textContent = web ? '独立 Chrome 连接两个官网，无需手机或 ADB。' :
-      '通过 USB 调试操作手机上的两个 App。请先解锁并登录。';
+    $('modeDesc').textContent = !web ? '通过 USB 调试操作手机上的两个 App。请先解锁并登录。' :
+      browser?.window_open ? '普通 Chrome 扩展已连接 · 三站共用一个窗口' :
+      '普通 Chrome · 在同一个窗口登录三站。扩展只需加载一次。';
     $('hintMode').textContent = web ? 'PC 网页 · 登录与连接 ↗' : '手机 ADB · 运行中请勿操作手机';
     $('startBtn').title = web ? '清空两站新会话的输入内容和待发附件，再发送本题' : '开始对话';
     const empty = $('stream').querySelector('.empty-text');
@@ -190,19 +212,24 @@
     renderHistoryFields();
     if (!web) return renderDevice();
 
-    $('cfgHeadless').checked = !!config.browser_headless;
+    $('extensionSetup').hidden = !!browser?.window_open;
+    $('extensionPath').value = browser?.extension_path || 'browser/extension';
     $('closeWebBtn').hidden = !browser?.window_open;
-    $('visibleCheckBtn').hidden = !config.browser_headless || checking || !restricted;
+    $('connectWebBtn').hidden = !!browser?.window_open;
+    $('connectWebBtn').textContent = S.action === 'connect' ? '连接中…' : '连接 Chrome';
+    if (browser?.driver === 'extension' && !browser.window_open) {
+      $('startBtn').disabled = $('initMemBtn').disabled = true;
+      $('startBtn').title = '先在设置中连接普通 Chrome 扩展';
+    }
     $('checkWebBtn').textContent = checking ? (verifying ? '等待验证…' : '检查中…') : '检查连接';
     for (const card of document.querySelectorAll('.web-provider')) {
       const login = card.querySelector('button');
       const state = sites[card.dataset.site];
-      const draft = state?.status === 'draft' && !state.history && browser.window_open && !config.browser_headless;
-      login.textContent = draft ? '查看草稿 ↗' : config.browser_headless ? '切换并登录 ↗' : '打开官网 ↗';
-      login.title = draft ? '切回官网输入框，保留草稿' :
-        config.browser_headless ? '切换到有窗口模式并打开官网，设置会保存' : '打开或切回本次登录标签页';
+      const draft = state?.status === 'draft' && !state.history && browser.window_open;
+      login.textContent = draft ? '查看草稿 ↗' : state?.status === 'challenge' ? '返回原页 ↗' : '打开官网 ↗';
+      login.title = draft ? '切回官网输入框，保留草稿' : '用普通 Chrome 打开或切回原标签';
       const site = SPEAKER[card.dataset.site].sub;
-      login.setAttribute('aria-label', draft ? `查看 ${site} 草稿` : `打开 ${site} 登录页`);
+      login.setAttribute('aria-label', draft ? `查看 ${site} 草稿` : `打开 ${site} 官网`);
       const text = card.querySelector('.site-status');
       text.dataset.status = state?.status || '';
       text.textContent = state?.message || (checking ? '正在检查官网编辑器…' : '未检查');
@@ -214,21 +241,20 @@
     el.classList.toggle('is-off', !checking && blocked);
     el.querySelector('.device-text').textContent = 'PC 网页';
     el.querySelector('.device-serial').textContent = checking ? (verifying ? '等待验证' : '检查中') :
-      onlyDraft ? '开局清空草稿' : known ? ready + ' / 2 就绪' : '未检查';
-    const notice = browser?.setup || (checking ? (job?.running ? '对话预检中，两站就绪后才会发送。' : '只检查页面状态，不发送消息。') :
+      onlyDraft ? '开局清空草稿' : known ? ready + ' / 2 就绪' : browser?.window_open ? '扩展已连接' : '连接 Chrome';
+    const notice = S.action === 'connect' ? '请保留普通 Chrome 窗口，正在连接本地扩展…' :
+      browser?.setup || (checking ? (job?.running ? '对话预检中，两站就绪后才会发送。' : '只检查页面状态，不发送消息。') :
       ready === 2 && browser?.window_open ? '两站均已就绪。保持专用窗口打开，开始前会直接核对当前页面。' :
       ready === 2 ? '两站上次检查均已就绪。每次对话开始前会重新检查。' :
       Object.values(sites).some(s => s.history) ? '请先手动处理原会话里的草稿，再初始化记忆。' :
       onlyDraft ? '检查连接会保留草稿。点「开始对话」会清空两站新会话中的文字和待发附件，需要保留的内容请先另存。' :
-      restricted && config.browser_headless ? '已登录也可能需要官网验证。「切换到有窗口检查」会关闭后台模式并保存，只检查连接。' :
-      sites.chatgpt?.status === 'challenge' || sites.deepseek?.status === 'challenge' ?
-        '保持专用窗口打开，在原页面按官网提示操作。验证后再点「检查连接」，无需刷新。' :
+      Object.values(sites).some(s=>s.status === 'challenge') ?
+        '已暂停。请在普通 Chrome 原标签中完成验证，保持窗口打开，再检查一次。' :
       restricted ? '官网拒绝访问。请在专用窗口核对访问权限，稍后再试。' :
       Object.values(sites).some(s => s.status === 'changed') ? '请在对应官网回到空白新对话，保留窗口并重新检查。' :
       browser?.window_open && !known ? '请在官网手动登录，保持专用窗口打开，再点「检查连接」。检查不会发送消息。' :
       known ? '部分网页尚未就绪。请根据上方提示处理后重新检查。' :
-      config.browser_headless ? '点击「切换并登录」会关闭后台模式并保存，在有窗口模式下完成登录。' :
-      '日常 Chrome 中已登录的账号不会自动带入。检查连接不会发送消息。');
+      '在 BFFD 打开的普通 Chrome 中加载扩展。已安装可直接检查连接。登录后请保持窗口打开。');
     el.title = notice;
     $('webNotice').textContent = notice;
     $('webNotice').classList.toggle('is-err', blocked);
@@ -290,7 +316,7 @@
     const duplicate = pendingReply(r);
     const next = messages.length - Number(duplicate);
     const limit = cfg.max_rounds;
-    const issue = !webMode() || cfg.browser_headless ? '请先在设置中切换到 PC 网页有窗口模式' :
+    const issue = !webMode() ? '请先在设置中切换到 PC 网页模式' :
       !S.state.browser?.window_open ? '请先在设置中打开两个官网，选中各自的原会话' :
       next - 1 > limit ? '已记录的轮数超过当前上限，请先调整设置' : '';
     const agreed = cfg.auto_converge && messages.length >= 3 && messages.slice(-2).every(m=>m.suggests_end === true);
@@ -609,14 +635,18 @@
 
   }
 
+  const numericSettings = {
+    cfgRounds: ['max_rounds', 5], cfgTimeout: ['wait_timeout', 180],
+    cfgGeminiTimeout: ['gemini_timeout', 300], cfgTopK: ['top_k', 6],
+    cfgFactLen: ['max_fact_len', 60], cfgHistoryKeep: ['history_keep', 20],
+  };
+
   function renderConfig() {
     const c = S.state.config || {};
     $('cfgTopic').value = c.topic || '';
-    $('cfgRounds').value = c.max_rounds ?? 5;
-    $('cfgTimeout').value = c.wait_timeout ?? 180;
-    $('cfgTopK').value = c.top_k ?? 6;
-    $('cfgFactLen').value = c.max_fact_len ?? 60;
-    $('cfgHistoryKeep').value = c.history_keep ?? 20;
+    for (const [id, [key, fallback]] of Object.entries(numericSettings)) {
+      $(id).value = c[key] ?? fallback;
+    }
     $('cfgMemory').checked = c.use_memory !== false;
     $('cfgSplit').checked = c.use_split !== false;
     $('cfgConverge').checked = c.auto_converge !== false;
@@ -758,33 +788,23 @@
     return configQueue;
   }
 
-  function numberSetting(id, fallback) {
-    const input = $(id);
-    const n = input.valueAsNumber;
-    return Number.isFinite(n) ? Math.min(+input.max, Math.max(+input.min, Math.trunc(n))) : fallback;
+  // 会提交消息的操作必须等设置写入成功。失败后展示已保存值，等用户确认后重试。
+  async function requireSavedConfig() {
+    const pending = configQueue;
+    if (await pending !== false) return;
+    if (configQueue === pending) {
+      configQueue = Promise.resolve();
+      renderConfig();
+    }
+    throw new Error('设置未保存，请重新核对');
   }
 
-  function collectConfig() {
-    const starter = document.querySelector('#cfgStarter .seg-btn.is-on')?.dataset.val || 'deepseek';
-    const keep = [...document.querySelectorAll('#cfgKeepAlways .chip.is-on')].map((c) => c.dataset.cat);
-    return {
-      topic: $('cfgTopic').value.trim(),
-      max_rounds: numberSetting('cfgRounds', 5),
-      starter,
-      use_memory: $('cfgMemory').checked,
-      use_split: $('cfgSplit').checked,
-      auto_converge: $('cfgConverge').checked,
-      wait_timeout: numberSetting('cfgTimeout', 180),
-      top_k: numberSetting('cfgTopK', 6),
-      max_fact_len: numberSetting('cfgFactLen', 60),
-      history_keep: numberSetting('cfgHistoryKeep', 20),
-      keep_always: keep,
-      ui: {
-        bg_strength: parseInt($('cfgBg').value, 10) / 100,
-        bubble_width: parseInt($('cfgBubble').value, 10) / 100,
-        font_size: parseInt($('cfgFont').value, 10),
-      },
-    };
+  function saveNumber(input) {
+    const [key, fallback] = numericSettings[input.id];
+    const n = input.valueAsNumber;
+    const value = Number.isFinite(n) ? Math.min(+input.max, Math.max(+input.min, Math.trunc(n))) : fallback;
+    input.value = value;
+    return saveConfig({[key]: value});
   }
 
   async function startRun() {
@@ -799,12 +819,7 @@
     S.action = 'start';
     renderConnection();
     try {
-      const pendingSettings = configQueue;
-      if (await pendingSettings === false) {
-        if (configQueue === pendingSettings) configQueue = Promise.resolve();
-        await refresh();
-        throw new Error('设置未保存，请重新核对');
-      }
+      await requireSavedConfig();
       if (S.state.config.mode !== mode) {
         await refresh();
         throw new Error('运行模式已改变，请核对后重新开始');
@@ -859,7 +874,7 @@
   // 只响应用户点选历史，不在轮询、刷新或切回浏览器时反复读取官网。
   async function syncSelection() {
     const run = currentRun();
-    if (!canResume(run) || run.id !== S.runId || S.action || !webMode() || S.state.config.browser_headless ||
+    if (!canResume(run) || run.id !== S.runId || S.action || !webMode() ||
         !S.state.browser?.window_open || S.state.browser.checking || S.state.gemini?.phase) return;
     S.action = 'sync';
     const note = S.syncNote = {id:run.id, text:'正在核对已打开的原会话，不会发送消息…'};
@@ -920,12 +935,12 @@
   async function resumeRun() {
     const run = currentRun();
     if (!run || S.action || $('resumeBtn').disabled || $('resumeBar').hidden) return;
-    const {max_rounds,auto_converge} = S.state.config;
     S.action = 'resume';
     S.syncNote = null;
     renderConnection();
     try {
-      if (await configQueue === false) throw new Error('请先确认设置已保存');
+      await requireSavedConfig();
+      const {max_rounds,auto_converge} = S.state.config;
       await api('/api/resume', {id:run.id,mode:'browser',max_rounds,auto_converge,
         ended:run.ended || '',messages:run.messages.length});
       S.runId = run.id;
@@ -966,7 +981,7 @@
     S.action = 'init';
     renderConnection();
     try {
-      await configQueue;
+      await requireSavedConfig();
       await api('/api/memory/init', { histories, mode: S.state.config.mode });
       S.logView = 'open';
       startPolling();
@@ -985,9 +1000,48 @@
     document.querySelector('.settings-scroll').scrollTop = 0;
   }
 
-  async function changeConnection(action, payload, showWindow = false) {
+  // 测速与登录状态分开。只在用户点检查时取一次样本，慢网按实际收到的字节估算。
+  let speedProbe;
+  async function measureSpeed() {
+    speedProbe?.abort();
+    const probe = speedProbe = new AbortController();
+    const out = $('netSpeed');
+    out.textContent = 'Cloudflare · 测速中…';
+    const size = 512 * 1024;
+    const timer = setTimeout(() => probe.abort(), 8000);
+    const start = performance.now();
+    let first = 0, bytes = 0;
+    try {
+      const res = await fetch('https://speed.cloudflare.com/__down?bytes=' + size, {
+        signal:probe.signal, cache:'no-store', credentials:'omit', referrerPolicy:'no-referrer', redirect:'error',
+      });
+      if (!res.ok || !res.body || res.headers.get('content-type')?.includes('text/html')) throw new Error();
+      first = Math.round(performance.now() - start);
+      const reader = res.body.getReader();
+      while (bytes < size) {
+        const {value,done} = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+      }
+      if (bytes !== size) throw new Error();
+    } catch {
+      if (probe !== speedProbe) return;
+      if (!probe.signal.aborted || !bytes) {
+        out.textContent = probe.signal.aborted ? 'Cloudflare · 测速超时' : 'Cloudflare · 测速失败';
+        return;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (probe !== speedProbe) return;
+    const mbps = bytes * 8 / Math.max(1, performance.now() - start) / 1000;
+    out.textContent = `Cloudflare · 首包 ${first} ms · 下载 ${mbps.toFixed(2)} Mbps` +
+      (bytes < size ? '（超时估算）' : '');
+  }
+
+  async function changeConnection(action, payload) {
     if (S.action || !S.state) return;
-    const viewDraft = action === 'login' && !showWindow && S.state.browser?.sites?.[payload.site]?.status === 'draft';
+    const viewDraft = action === 'login' && S.state.browser?.sites?.[payload.site]?.status === 'draft';
     S.action = action;
     if (action === 'check') S.state.browser.sites = {};
     renderConnection();
@@ -997,15 +1051,16 @@
         await saveConfig(payload);
       } else {
         await configQueue;
-        if (showWindow && !await saveConfig({browser_headless: false}, true)) return;
         if (action === 'check') {
+          measureSpeed();
           renderConnection();
           startPolling();
         }
         await api('/api/browser/' + action, payload);
         if (action === 'login') toast(viewDraft ? '请手动处理官网草稿，再回来检查。' :
           '请在官网登录，保持窗口打开后检查连接。', 'ok');
-        if (action === 'close') toast('专用窗口已关闭，登录资料已保留。', 'ok');
+        if (action === 'close') toast('已断开扩展，Chrome 和官网标签保持打开。', 'ok');
+        if (action === 'connect') toast('扩展已连接，可登录三站或检查连接。','ok');
       }
     } catch (err) {
       problem = err.message;
@@ -1024,24 +1079,24 @@
   // Gemini 只向本次草稿提供候选题。唯一的开局入口仍是 startRun。
   const phaseText = {
     searching: '正在向 Gemini 征集公开网络灵感…', writing: '正在创作候选题…',
-    check: '正在检查 Gemini…', review: '正在点评本局…', login: '正在打开登录窗口…',
+    check: '正在检查 Gemini…', review: '正在点评本局…', login: '正在打开 Gemini 标签页…',
   };
   const selection = () => Object.fromEntries(Object.keys(SPEAKER).map(site =>
     [site, Array.from($('cuePreview').querySelectorAll(`[data-site="${site}"]:checked`), el => el.value)]));
 
-  const choiceHint = '请在 Gemini 窗口手动选择是否关联应用，处理后自动继续读取，请勿重发。';
+  const choiceHint = '请在 Gemini 标签页手动选择是否关联应用，处理后自动继续读取，请勿重发。';
   function renderGemini(locked) {
     const info = S.state?.gemini || {};
     const phase = info.phase || (S.action.startsWith('gemini-') ? S.action.slice(7) : '');
-    const login = info.manual;
     const notice = $('geminiStatus');
-    notice.textContent = info.app_choice ? choiceHint : login ? '登录完成后请关闭普通 Chrome 窗口' :
-      phaseText[phase] || info.site?.message || '未检查';
-    notice.dataset.status = phase || (login ? 'login' : info.site?.status || '');
-    $('geminiClose').hidden = !info.window_open;
-    $('geminiLogin').disabled = !!(locked || login || info.window_open);
-    $('geminiCheck').disabled = !!(locked || login);
-    $('geminiClose').disabled = locked;
+    const busy = S.state?.browser?.checking || S.action === 'check' ? '正在检查双站连接，请稍后再登录' :
+      S.state?.job?.running ? '当前任务结束后可登录 Gemini' : '';
+    notice.textContent = S.disconnected ? connectionError + ' 正在重连…' :
+      info.app_choice ? choiceHint :
+      phaseText[phase] || busy || info.site?.message || '未检查';
+    notice.dataset.status = S.disconnected ? 'error' : phase || (busy ? 'busy' : info.site?.status || '');
+    $('geminiLogin').disabled = locked;
+    $('geminiCheck').disabled = locked;
     for (const b of document.querySelectorAll('#topicModes button'))
       b.disabled = locked;
     $('startBtn').disabled = locked || (S.kind === 'gemini' && !$('topicInput').value.trim());
@@ -1061,11 +1116,11 @@
     clearTimeout(S.cooldownTimer);
     if (cooldown > 0 && $('topicDialog').open)
       S.cooldownTimer = setTimeout(renderConnection, 1000);
-    $('generateTopics').disabled = !!(locked || missing || login || cooldown > 0);
+    $('generateTopics').disabled = !!(locked || missing || cooldown > 0);
     const status = $('topicStatus');
     status.classList.toggle('is-err', !!S.generationError);
     status.textContent = (info.app_choice && choiceHint) || phaseText[phase] || S.generationError ||
-      (login ? '请先关闭手动登录窗口' : missing ? '请双方各选至少一条，或取消本局记忆。' :
+      (missing ? '请双方各选至少一条，或取消本局记忆。' :
         cooldown > 0 ? String(cooldown) + ' 秒后可再次出题' : S.topics.length ? '点击一题放进输入框' : '');
   }
 
@@ -1076,8 +1131,10 @@
     renderConnection();
     let problem;
     try {
-      await configQueue;
+      if (action === 'topics') await requireSavedConfig();
+      else await configQueue;
       startPolling();
+      if (action === 'login') toast('请在 Gemini 标签登录后保持窗口打开。','ok');
       return await api('/api/gemini/' + action, body);
     } catch (err) {
       problem = err.message;
@@ -1087,7 +1144,7 @@
       S.action = '';
       await refresh();
       renderConnection();
-      if (problem && action !== 'topics') $('geminiStatus').textContent = problem;
+      if (problem && action !== 'topics' && !S.disconnected) $('geminiStatus').textContent = problem;
     }
   }
 
@@ -1204,7 +1261,7 @@
       switchView('settings');
       $('musePanel').scrollIntoView({block:'center'});
     };
-    for (const action of ['Login','Check','Close'])
+    for (const action of ['Login','Check'])
       $('gemini' + action).onclick = () => geminiRequest(action.toLowerCase());
     for (const [id,key] of [['cfgSearch','gemini_search'],['cfgReview','gemini_review']]) {
       $(id).onchange = async () => {
@@ -1232,16 +1289,22 @@
       const b = e.target.closest('button');
       if (b && !b.disabled && !b.classList.contains('is-on')) changeConnection('config', {mode: b.dataset.val});
     };
-    $('cfgHeadless').onchange = () => changeConnection('config', {browser_headless: $('cfgHeadless').checked});
     $('checkWebBtn').onclick = () => changeConnection('check', {});
+    $('connectWebBtn').onclick = () => changeConnection('connect', {});
+    $('extensionsBtn').onclick = () => changeConnection('extensions', {});
+    $('copyExtensionPath').onclick = async () => {
+      const path = $('extensionPath');
+      path.select();
+      try { await navigator.clipboard.writeText(path.value); toast('扩展目录已复制','ok'); }
+      catch { toast('路径已选中，请手动复制。'); }
+    };
     $('closeWebBtn').onclick = () => changeConnection('close', {});
-    $('visibleCheckBtn').onclick = () => changeConnection('check', {}, true);
     document.querySelectorAll('.web-provider button').forEach((b) => {
-      b.onclick = () => changeConnection('login', {site: b.closest('.web-provider').dataset.site},
-        !!S.state.config.browser_headless);
+      b.onclick = () => changeConnection('login', {site:b.closest('.web-provider').dataset.site});
     });
     window.addEventListener('focus', () => {
-      if (S.state?.browser?.window_open && !S.action && !S.pollTimer) refresh();
+      if ((S.view === 'settings' || S.state?.browser?.window_open || S.state?.gemini?.window_open) &&
+          !S.action && !S.pollTimer) refresh();
     });
     $('newBtn').onclick = () => {
       S.composeDraft = true;
@@ -1303,39 +1366,32 @@
       }
     };
 
-    // 配置：失焦或改动后保存
-    $('cfgTopic').addEventListener('change', () => saveConfig(collectConfig()));
-    const numbers = {
-      cfgRounds: 'max_rounds', cfgTimeout: 'wait_timeout', cfgTopK: 'top_k',
-      cfgFactLen: 'max_fact_len', cfgHistoryKeep: 'history_keep',
-    };
-    Object.entries(numbers).forEach(([id, key]) => {
-      $(id).addEventListener('change', () => {
-        const config = collectConfig();
-        $(id).value = config[key];
-        saveConfig(config);
-      });
-    });
-    $('cfgMemory').addEventListener('change', () => saveConfig(collectConfig()));
-    $('cfgSplit').addEventListener('change', () => saveConfig(collectConfig()));
-    $('cfgConverge').addEventListener('change', () => saveConfig(collectConfig()));
+    // 只提交改动的字段，避免旧页面覆盖另一个控制台刚保存的设置。
+    $('cfgTopic').onchange = () => saveConfig({topic: $('cfgTopic').value.trim()});
+    for (const id of Object.keys(numericSettings)) {
+      $(id).onchange = () => saveNumber($(id));
+    }
+    for (const [id, key] of [['cfgMemory','use_memory'], ['cfgSplit','use_split'], ['cfgConverge','auto_converge']]) {
+      $(id).onchange = () => saveConfig({[key]: $(id).checked});
+    }
 
     $('cfgStarter').addEventListener('click', (e) => {
       const b = e.target.closest('.seg-btn');
       if (!b) return;
       document.querySelectorAll('#cfgStarter .seg-btn').forEach((x) => x.classList.toggle('is-on', x === b));
-      saveConfig(collectConfig());
+      saveConfig({starter: b.dataset.val});
     });
 
     $('cfgKeepAlways').addEventListener('click', (e) => {
       const c = e.target.closest('.chip');
       if (!c) return;
       c.classList.toggle('is-on');
-      saveConfig(collectConfig());
+      saveConfig({keep_always: [...document.querySelectorAll('#cfgKeepAlways .chip.is-on')].map(chip => chip.dataset.cat)});
     });
 
     // 外观滑块：拖动时实时预览，松手才存
-    ['cfgBg', 'cfgBubble', 'cfgFont'].forEach((id) => {
+    const sliders = {cfgBg: ['bg_strength', 100], cfgBubble: ['bubble_width', 100], cfgFont: ['font_size', 1]};
+    Object.entries(sliders).forEach(([id, [key, scale]]) => {
       const el = $(id);
       el.addEventListener('input', () => {
         const ui = {
@@ -1351,19 +1407,15 @@
         $('valBubble').textContent = $('cfgBubble').value + '%';
         $('valFont').textContent = $('cfgFont').value + 'px';
       });
-      el.addEventListener('change', () => saveConfig(collectConfig(), true));
+      el.addEventListener('change', () => saveConfig({ui: {[key]: el.valueAsNumber / scale}}, true));
     });
 
     // 步进器
     document.querySelectorAll('.step-btn').forEach((b) => {
       b.addEventListener('click', () => {
         const input = b.parentElement.querySelector('input');
-        const step = parseInt(b.dataset.step, 10);
-        const min = parseInt(input.min, 10) || 0;
-        const max = parseInt(input.max, 10) || 999;
-        const cur = parseInt(input.value, 10) || 0;
-        input.value = Math.min(max, Math.max(min, cur + step));
-        saveConfig(collectConfig());
+        input.value = (input.valueAsNumber || 0) + Number(b.dataset.step);
+        saveNumber(input);
       });
     });
 

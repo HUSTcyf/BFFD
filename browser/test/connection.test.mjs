@@ -7,7 +7,7 @@ import { workspace } from '../worker.mjs';
 
 test('Gemini 独立预检、只点一次、不混入主对话或思考、每次新标签', async t => {
   const local = await contextFor(t);
-  const run = workspace(local, false);
+  const run = workspace(local);
   await assert.rejects(run({op:'gemini', action:'login'}), /普通 Chrome/);
   assert.equal((await run({op:'gemini', action:'check'})).site.status, 'ready');
   const page = local.pages()[0];
@@ -46,6 +46,23 @@ test('Gemini 登录、验证码、额度、附件、历史与草稿均禁止发�
   await tab.page.locator('[contenteditable]').fill('原有草稿');
   await assert.rejects(tab.send('禁止发送'), /未发送/);
   assert.equal(await tab.page.locator('.ql-editor').innerText(), '原有草稿');
+  await assertSent(tab.page);
+});
+
+test('Gemini 地区提示页不能当成登录过期、可用编辑器或普通跳转', async t => {
+  const tab = await open(t, 'gemini');
+  const text = 'Gemini 目前不支持你所在的地区。敬请期待！';
+  await tab.page.locator('.ql-editor').fill(text);
+  assert.equal((await tab.open()).status,'draft');
+  await tab.page.evaluate(msg => {
+    history.replaceState({}, '', '/');
+    document.body.innerHTML = '<main></main>';
+    document.querySelector('main').textContent = msg;
+  }, text);
+  const result = await tab.open();
+  assert.equal(result.status,'region');
+  assert.match(result.message,/地区/);
+  await assert.rejects(tab.send('不要发送'), /停止/);
   await assertSent(tab.page);
 });
 
@@ -100,6 +117,39 @@ test('Gemini 多行提问只忽略读屏标题，正文多字或被替换都不�
   }
 });
 
+test('Gemini 完成操作栏可识别新版按钮，代码块和思考区的复制按钮无效', async t => {
+  const tab = await open(t, 'gemini');
+  await tab.send('等候中');
+  await tab.page.evaluate(() => {
+    document.querySelector('.send-button').setAttribute('aria-label','发送');
+    document.querySelector('message-actions').remove();
+    document.querySelector('model-response').insertAdjacentHTML('beforeend',
+      '<code-block><button class="copy-button" aria-label="复制">复制代码</button></code-block>' +
+      '<model-thoughts><button class="copy-button">复制</button></model-thoughts>');
+  });
+  assert.equal((await tab.evaluate({op:'read'})).status,'waiting');
+  await tab.page.evaluate(() => {
+    document.querySelector('message-content').innerHTML='<div id="model-response-message-content-1"><p>收到原始回复。</p></div>';
+    document.querySelector('model-response').insertAdjacentHTML('beforeend',
+      '<div role="group"><button aria-label="答得好"></button><button aria-label="重做"></button><button aria-label="复制"></button></div>');
+  });
+  assert.equal(await tab.read(3),'收到原始回复。');
+  await assertSent(tab.page,'等候中');
+});
+
+test('Gemini 超时会说明缺少的完成信号，不保存正文片段或重复发送', async t => {
+  for (const [remove,expected] of [['message-actions',/操作栏/],['message-content',/正文/],['user-query',/提问/]]) {
+    const tab=await open(t,'gemini');
+    await tab.send('等候中');
+    await tab.page.evaluate(selector=>{
+      document.querySelector('.send-button').setAttribute('aria-label','发送');
+      document.querySelector(selector).remove();
+    },remove);
+    await assert.rejects(tab.read(.35), e=>expected.test(e.message) && !/等候中|还没写完/.test(e.message));
+    await assertSent(tab.page,'等候中');
+  }
+});
+
 test('Gemini 没有明确的登录状态或遇到 HTTP 限制时不填写', async t => {
   for (const [status, expected] of [[200,'login'],[403,'forbidden'],[429,'limited']]) {
     const page = await pageFor(t);
@@ -111,11 +161,10 @@ test('Gemini 没有明确的登录状态或遇到 HTTP 限制时不填写', asyn
   }
 });
 
-test('Gemini 不在无窗口模式打开、不发送给其他页面、不重复提交', async t => {
-  await assert.rejects(workspace(await contextFor(t), true)({op:'gemini',action:'ask',text:'不发送'}), /窗口/);
+test('Gemini 超时不重发，也不发送给其他页面', async t => {
   const tab = await open(t, 'gemini');
   await tab.send('等候中');
-  await assert.rejects(tab.read(.55),/时限/);
+  await assert.rejects(tab.read(.55),/时限.*生成/);
   await assert.rejects(tab.send('不能重发'),/停止/);
   await assertSent(tab.page, '等候中');
   const other = await open(t, 'gemini');
@@ -161,7 +210,8 @@ test('连续预检保留已有草稿，不因重载绕过检查', async t => {
 test('首次检查超时后保留验证标签，后续检查仅在新文档成功后通过', async t => {
   const tab = await interstitial(t, '<title>请稍候</title><textarea id="prompt-textarea"></textarea>');
   assert.equal((await tab.open(undefined, {verificationMs: 300})).status, 'challenge');
-  assert.equal((await tab.open(undefined, {verificationMs: 300})).status, 'challenge');
+  assert.equal((await tab.open(undefined, {verificationMs: 300,
+    onVerification: () => assert.fail('同一验证页不应再次弹出并等待')})).status, 'challenge');
   await tab.page.goto('https://chatgpt.com/?verified');
   assert.equal((await tab.open()).status, 'ready');
 });
@@ -180,7 +230,7 @@ test('浏览器任务 · 登录、两次检查、首次发送共用同一对标�
   const local = await contextFor(t);
   const docs = [];
   local.on('request', r => { if (r.isNavigationRequest()) docs.push(r.url()); });
-  const execute = workspace(local, false);
+  const execute = workspace(local);
   await execute({op: 'login', site: 'chatgpt'});
   await execute({op: 'login', site: 'deepseek'});
   await execute({op: 'login', site: 'chatgpt'});
@@ -218,7 +268,7 @@ test('浏览器任务 · 预检后更改对端草稿会阻止发送，手动关�
 
 async function newPair(t) {
   const local = await contextFor(t);
-  const run = workspace(local,false);
+  const run = workspace(local);
   await run({op:'open'});
   const pages = Object.fromEntries(Object.entries(providers).map(([site,{home}])=>
     [site,local.pages().find(p=>p.url()===home+'/')]));

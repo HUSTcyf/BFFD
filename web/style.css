@@ -790,6 +790,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-si
 .muse-heading .block-desc { margin: 0; }
 .muse-actions { gap: 8px 12px; margin-block: 14px; }
 .muse-options { gap: 12px 24px; padding-top: 13px; border-top: 1px solid var(--line-strong); margin-bottom: 9px; }
+.muse-timeout { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--tx-2); }
+.muse-timeout .input { width: 76px; padding: 6px 8px; color: var(--tx-1); }
 .muse-portrait { margin: auto 0; text-align: center; }
 .muse-portrait img {
   display: block; width: clamp(118px, 10.5vw, 160px); aspect-ratio: .6;
@@ -968,6 +970,25 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .site-status[data-status=""] { color: var(--tx-3); }
 .site-status[data-status="ready"] { color: var(--ok); }
 .web-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.extension-folder, .extension-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.extension-folder {
+  margin-bottom: 16px; padding: 10px; border-radius: var(--radius-m); background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+#extensionPath {
+  flex: 1 1 230px; min-width: 0; background: transparent; color: var(--tx-2);
+  padding: 4px 6px; font: 12px/1.6 var(--mono, monospace); border: none;
+}
+#extensionPath:focus-visible { outline: 1px solid var(--whale-line); }
+#extensionSetup[hidden] + .web-providers { margin-top: 18px; }
+#netSpeed { color: var(--tx-3); font-size: 12px; overflow-wrap: anywhere; }
+.extension-actions { margin-left: auto; }
+@media (max-width: 560px) {
+  #extensionPath { order: -1; flex-basis: 100%; }
+  .extension-folder { justify-content: space-between; }
+  .extension-actions { width: 100%; }
+  .extension-actions .btn { flex: 1 1 auto; padding-inline: 9px; }
+}
 .web-help, .web-notice { margin: 9px 0 0; font-size: 12.5px; color: var(--tx-3); overflow-wrap: anywhere; }
 .web-notice.is-err { color: var(--warn); }
 .web-help summary { color: #a6bfff; cursor: pointer; width: fit-content; }

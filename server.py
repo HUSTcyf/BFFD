@@ -29,38 +29,22 @@ _job_lock = threading.Lock()
 _checking = False
 _browser_sites = {}
 _browser_window: pc_browser.BrowserSession | None = None
-_cat = {"phase": "", "window": None, "login": None, "site": {}, "next_topic": 0}
+_cat = {"phase": "", "site": {}, "next_topic": 0}
 
 
 def _close_cat():
-    window = _cat["window"]
-    _cat.update(window=None, site={})
-    if window is not None:
-        window.__exit__(None, None, None)
-
-
-def _manual_login():
-    return _cat["login"] is not None and _cat["login"].poll() is None
-
-
-def _gemini_window():
-    """调用方持有任务锁。专用进程只服务 Gemini，手动登录不受控制。"""
-    if _manual_login():
-        raise ValueError("请先关闭手动登录 Gemini 的普通 Chrome 窗口")
-    if _cat["window"] is not None and not _cat["window"].active():
-        _close_cat()
-    if _cat["window"] is None:
-        _cat["window"] = pc_browser.BrowserSession(headless=False).__enter__()
-    return _cat["window"]
+    _cat["site"] = {}
 
 
 def _gemini_state():
     with _job_lock:
-        if _cat["window"] is not None and not _cat["phase"] and not _cat["window"].active():
-            _close_cat()
-        return {"phase": _cat["phase"], "site": _cat["site"].copy(), "manual": _manual_login(),
-                "app_choice": getattr(_cat["window"], "awaiting_app_choice", False) is True,
-                "window_open": _cat["window"] is not None,
+        window = _browser_window
+        if window is not None and not window.active() and not _busy():
+            _close_window()
+            window = None
+        return {"phase": _cat["phase"], "site": _cat["site"].copy(),
+                "app_choice": getattr(window, "awaiting_app_choice", False) is True,
+                "window_open": window is not None,
                 "cooldown": max(0, int(_cat["next_topic"] - time.monotonic() + .999))}
 
 
@@ -74,21 +58,23 @@ def gemini_action(action: str, body: dict) -> tuple[dict, int]:
             _close_cat()
             return {"ok": True}, 200
         if action == "login":
-            if _manual_login() or _cat["window"] is not None and _cat["window"].active():
-                return {"ok": False, "error": "已有 Gemini 窗口。请先关闭该窗口再登录"}, 409
             _close_cat()
-            _cat["login"] = pc_browser.open_login("gemini")
-            return {"ok": True}, 200
+            if _browser_window is None or not _browser_window.active():
+                pc_browser.open_login("gemini")
+                return {"ok": True}, 200
         if action == "topics" and _cat["next_topic"] > time.monotonic():
             return {"ok": False, "error": "请稍后再出题，避免连续向 Gemini 发送请求"}, 429
-        window = _gemini_window()
-        _cat["phase"] = "check" if action == "check" else "searching" if body.get("web_search") else "writing"
+        window = _visible_session()
+        _cat["phase"] = action if action in ("check", "login") else "searching" if body.get("web_search") else "writing"
 
     def progress(phase):
         with _job_lock:
             _cat["phase"] = phase
 
     try:
+        if action == "login":
+            window.login("gemini")
+            return {"ok": True}, 200
         if action == "check":
             result = window.gemini("check")
             with _job_lock:
@@ -117,7 +103,7 @@ def _review_once(record_id: str, sink: list):
     try:
         prompt = gemini.review_prompt(record)
         with _job_lock:
-            window = _gemini_window()
+            window = _visible_session()
         sink.append("  [Gemini] 对话已结束，正在生成本局点评")
         review = {"status": "done", "text": gemini.review(window, prompt)}
     except (ValueError, pc_browser.BrowserError) as exc:
@@ -132,12 +118,13 @@ def _review_once(record_id: str, sink: list):
 
 
 def _close_window():
-    """调用方持有 _job_lock。只关闭本服务创建的浏览器，保留专用目录。"""
+    """调用方持有 _job_lock。仅断开本地扩展，绝不关闭用户的 Chrome。"""
     global _browser_window
     window, _browser_window = _browser_window, None
     if window is not None:
         window.__exit__(None, None, None)
     _browser_sites.clear()
+    _close_cat()
 
 
 def _visible_session():
@@ -145,7 +132,7 @@ def _visible_session():
     if _browser_window is not None and not _browser_window.active():
         _close_window()
     if _browser_window is None:
-        _browser_window = pc_browser.BrowserSession(headless=False).__enter__()
+        _browser_window = pc_browser.BrowserSession().__enter__()
     return _browser_window
 
 # 上一次成功查到的设备状态。见 device_status() 的说明。
@@ -251,11 +238,12 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
             return {"ok": False, "error": "正在检查网页登录，请稍后再试"}
         if _busy():
             return {"ok": False, "error": "请等待当前任务或 Gemini 完成"}
+        if resume_id and mode != "browser":
+            return {"ok":False, "error":"恢复需要 PC 网页模式"}
+        if mode == "browser" and (not _browser_window or not _browser_window.active()):
+            return {"ok":False, "error":"请先到设置连接普通 Chrome 扩展，并在同一个窗口中检查官网。"}
 
         log: list[str] = []
-        if resume_id and (mode != "browser" or config.get("browser_headless")
-                          or not _browser_window or not _browser_window.active()):
-            return {"ok":False, "error":"请先在专用 Chrome 窗口中选中两个官网的原会话"}
         record_id = resume_id or (runs.new_id() if argv[0] == "duel.py" else "")
         original_ime = ""
         pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
@@ -264,11 +252,10 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
             issue = pc_browser.setup_problem()
             if issue:
                 return {"ok": False, "error": issue}
-            if not config.get("browser_headless"):
-                # 空闲时由控制台读写。任务运行期间只有这个子进程使用 Node 的管道。
-                node = (_browser_window if resume_id else _visible_session()).proc
-                pipes = {"stdin": node.stdout, "stdout": node.stdin, "stderr": subprocess.PIPE}
-                argv = ["pc_browser.py", "_task", *argv]
+            # 任务期间把唯一的连接临时借给子进程。结束后仍可复用三站标签。
+            node = _browser_window.proc
+            pipes = {"stdin": node.stdout, "stdout": node.stdin, "stderr": subprocess.PIPE}
+            argv = ["pc_browser.py", "_task", *argv]
         else:
             try:
                 original_ime = duel.shell("settings get secure default_input_method", timeout=5).strip()
@@ -369,22 +356,25 @@ def browser_action(action: str, body: dict) -> dict:
     with _job_lock:
         if _busy():
             return {"ok": False, "error": "请等待当前任务或连接检查完成"}
-        cfg = config.load()
-        if cfg["mode"] != "browser":
-            raise ValueError("请先切换到 PC 网页模式")
+        if action == "extensions":
+            pc_browser.open_login("extensions")
+            return {"ok": True, "path":str(pc_browser.EXTENSION)}
         if action == "close":
             _close_window()
             return {"ok": True}
-        if action == "login":
+        if config.get("mode") != "browser" and action != "connect":
+            raise ValueError("请先切换到 PC 网页模式")
+        if action in ("login", "manual-login"):
             site = body.get("site")
             if not isinstance(site, str) or site not in pc_browser.SITES:
-                raise ValueError("请选择要登录的官网")
-            if cfg["browser_headless"]:
-                raise ValueError("请先关闭「后台无窗口运行」后再登录")
+                raise ValueError("请选择官网")
             _browser_sites.pop(site, None)
-        else:
+            if _browser_window is None or not _browser_window.active():
+                pc_browser.open_login(site)
+                return {"ok": True}
+        elif action == "check":
             _browser_sites = {}
-        window = None if cfg["browser_headless"] else _visible_session()
+        window = _visible_session()
         _checking = True
 
     def progress(states):
@@ -392,14 +382,13 @@ def browser_action(action: str, body: dict) -> dict:
             _browser_sites.update(states)
 
     try:
-        if action == "login":
+        if action in ("login", "manual-login"):
             window.login(site)
             return {"ok": True}
-        if window is None:
-            with pc_browser.BrowserSession(headless=True) as browser:
-                sites = browser.inspect(progress=progress)
-        else:
-            sites = window.inspect(progress=progress)
+        if action == "connect":
+            window.connect()
+            return {"ok":True}
+        sites = window.inspect(progress=progress)
         with _job_lock:
             # 清理窗口状态时不能影响已经交给 HTTP 线程的上一份检查结果。
             _browser_sites = sites.copy()
@@ -428,8 +417,8 @@ def sync_history(body: dict) -> tuple[dict, int]:
         if set(body) != {"id", "ended", "messages"}:
             raise ValueError("同步只接受历史记录标识、结束时间和消息数")
         cfg = config.load()
-        if cfg["mode"] != "browser" or cfg["browser_headless"]:
-            raise ValueError("同步需要 PC 网页有窗口模式")
+        if cfg["mode"] != "browser":
+            raise ValueError("同步需要 PC 网页模式")
         record, plan = _selected_history(body)
         window = _browser_window
         if not window or not window.active():
@@ -472,7 +461,8 @@ def _browser_state():
     with _job_lock:
         if _browser_window is not None and not _browser_window.active() and not _busy():
             _close_window()
-        return {"checking": _checking, "sites": _browser_sites.copy(),
+        return {"checking": _checking, "sites": _browser_sites.copy(), "driver": "extension",
+                "extension_path": str(pc_browser.EXTENSION),
                 "window_open": _browser_window is not None, "setup": pc_browser.setup_problem()}
 
 
@@ -523,7 +513,7 @@ def full_state() -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BFFD/2.0"
+    server_version = "BFFD/2.1"
 
     def parse_request(self) -> bool:
         if not super().parse_request():
@@ -626,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 with _job_lock:
                     previous = config.load()
-                    switched = any(k in body and body[k] != previous[k] for k in ("mode", "browser_headless"))
+                    switched = body.get("mode",previous["mode"]) != previous["mode"]
                     if switched and _busy():
                         self._json({"ok": False, "error": "任务或连接检查结束后才能切换模式"}, 409)
                         return
@@ -635,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
                         _close_window()
                 self._json({"ok": True, "config": saved})
 
-            elif path in ("/api/browser/login", "/api/browser/check", "/api/browser/close"):
+            elif path in ("/api/browser/login", "/api/browser/manual-login", "/api/browser/check", "/api/browser/close",
+                          "/api/browser/extensions", "/api/browser/connect"):
                 self._json(browser_action(path.rsplit("/", 1)[-1], body))
 
             elif path in ("/api/gemini/login", "/api/gemini/check", "/api/gemini/preview",
@@ -681,8 +672,8 @@ class Handler(BaseHTTPRequestHandler):
 
             elif path == "/api/resume":
                 cfg = config.load()
-                if (body.get("mode") != "browser" or cfg["mode"] != "browser" or cfg["browser_headless"]):
-                    raise ValueError("恢复需要 PC 网页有窗口模式，请在专用 Chrome 中选中两条原会话")
+                if (body.get("mode") != "browser" or cfg["mode"] != "browser"):
+                    raise ValueError("恢复需要 PC 网页模式，请在专用 Chrome 中选中两条原会话")
                 if (type(body.get("max_rounds")) is not int or body["max_rounds"] != cfg["max_rounds"]
                         or body.get("auto_converge") is not cfg["auto_converge"]):
                     raise ValueError("轮数或自动收尾设置已改变，请刷新后核对")
@@ -757,7 +748,6 @@ def main() -> None:
         stop_job()
         with _job_lock:
             _close_window()
-            _close_cat()
         srv.server_close()
 
 

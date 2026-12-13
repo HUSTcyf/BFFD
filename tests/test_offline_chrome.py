@@ -22,14 +22,13 @@ from tests.fixtures import BrowserCase, FACTS, LINKS
 class OfflineChromeTests(BrowserCase):
     def setUp(self):
         super().setUp()
-        config.save({"browser_headless": True})
         self.use(patch.object(pc_browser, "WORKER", pc_browser.ROOT / "browser/test/offline.mjs"))
 
     def test_launch_failure_does_not_leave_phantom_window(self):
-        with pc_browser.BrowserSession(headless=False) as window:
+        with patch.dict(os.environ, BFFD_CHROME=str(self.root / "missing.exe")), \
+                patch.object(pc_browser, "setup_problem", return_value=""), pc_browser.BrowserSession() as window:
             with self.assertRaisesRegex(pc_browser.BrowserError, "无法启动"):
-                window.request("login",site="chatgpt",chrome=str(pc_browser.PROFILE / "missing.exe"),
-                               profile=str(pc_browser.PROFILE),headless=False)
+                window.login("chatgpt")
             window.proc.wait(timeout=3)
             self.assertFalse(window.active())
 
@@ -61,9 +60,10 @@ class OfflineChromeTests(BrowserCase):
         for file in ["pc_browser.py", "duel.py", "config.py", "runs.py", "memory.py", "convergence.py", "game.py"]:
             shutil.copyfile(pc_browser.ROOT / file, root / file)
         self.use(patch.object(server, "ROOT", root))
-        config.save({"mode": "browser", "browser_headless": False, "wait_timeout": 8})
+        config.save({"mode": "browser", "wait_timeout": 8, "gemini_timeout": 30})
         # Never invoke the standalone, online login shortcut in this offline test.
         self.use(patch.object(pc_browser, "open_login", side_effect=AssertionError("standalone")))
+        server._visible_session()
 
     def run_job(self, argv, *, resume_id="", review=False):
         result = server.start_job(argv, "离线验收", mode="browser", resume_id=resume_id, review=review)
@@ -192,7 +192,7 @@ class OfflineChromeTests(BrowserCase):
         self.assertIsNotNone(owner.poll())
         self.assertFalse(server.full_state()["browser"]["window_open"])
 
-    def test_topic_blind_game_and_final_review_use_separate_profiles(self):
+    def test_topic_blind_game_and_final_review_reuse_the_worker(self):
         self.prepare_panel()
         result, status = server.gemini_action("check", {})
         self.assertEqual((status, result["site"]["status"]), (200, "ready"))
@@ -206,7 +206,7 @@ class OfflineChromeTests(BrowserCase):
         })
         self.assertEqual((status,len(result["topics"]),len(result["sources"])), (200,2,1))
         self.assertFalse(runs.load_all())
-        self.assertIsNone(server._browser_window)
+        owner = server._browser_window.proc
         self.run_job(["duel.py", "不得泄露", "4", "deepseek", "browser", "guess-model"], review=True)
         record = runs.load_all()[0]
         self.assertEqual(record["status"], "done", server.job_state()["log"])
@@ -214,7 +214,7 @@ class OfflineChromeTests(BrowserCase):
         self.assertEqual(record["review"]["status"],"done")
         self.assertEqual(len(record["messages"]), 5)
         self.assertEqual(before,memory.load_memory())
-        self.assertNotEqual(server._browser_window.proc.pid, server._cat["window"].proc.pid)
+        self.assertIs(server._browser_window.proc, owner)
         self.assertEqual(server.gemini_action("close", {})[1], 200)
         self.assertTrue(server._browser_window.active())
 
@@ -246,7 +246,7 @@ class OfflineChromeTests(BrowserCase):
         root = self.root
         worker = root / "close.mjs"
         worker.write_text(
-            f'import {{startWorker}} from "{(pc_browser.ROOT / "browser/worker.mjs").as_uri()}";\n'
+            f'import {{startWorker}} from "{(pc_browser.ROOT / "browser/test/worker.mjs").as_uri()}";\n'
             f'import {{offline}} from "{pc_browser.WORKER.as_uri()}";\n'
             'await startWorker(async ctx => {await offline(ctx); setTimeout(()=>ctx.close(), 2500);});',
             encoding="utf-8",

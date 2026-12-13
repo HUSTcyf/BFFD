@@ -1,6 +1,5 @@
-// Lives in one document, held only by a Playwright JSHandle. Navigation destroys the
-// handle. No global functions, timers, clipboard access or delayed clicks in the page.
-export function bindComposer({ site, home, path, prefix }) {
+// Bound to one document in the extension’s isolated world. No clipboard, timers or delayed clicks.
+export function bindComposer({ site, home, path, prefix, binding }) {
   const gpt = site === 'chatgpt';
   const query = (selector, parent = document) => Array.from(parent.querySelectorAll(selector));
   const unique = items => items.length === 1 ? items[0] : null;
@@ -234,7 +233,7 @@ export function bindComposer({ site, home, path, prefix }) {
     return text ? {status: 'answer', text, count: all.length} : {status: 'waiting'};
   }
 
-  return request => {
+  const perform = request => {
     const status = guard(request.op === 'read' && pending?.sent);
     if (status) return {status};
     if (request.op === 'read') return read();
@@ -331,4 +330,8 @@ export function bindComposer({ site, home, path, prefix }) {
     send.click();
     return {status: guard(true) === 'changed' ? 'changed' : 'sent'};
   };
+  if (!binding) return perform;
+  if (location.origin !== home) return false;
+  globalThis.__bffd = {binding, perform};
+  return true;
 }

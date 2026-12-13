@@ -6,7 +6,7 @@
 
 ## PC 网页驱动
 
-- [Playwright Core](https://github.com/microsoft/playwright) 采用 Apache-2.0。`playwright-core` 的版本、下载地址和完整性值见 [browser/package-lock.json](browser/package-lock.json)。
+- [Playwright Core](https://github.com/microsoft/playwright) 仅用于离线开发测试，采用 Apache-2.0。`playwright-core` 的版本、下载地址和完整性值见 [browser/package-lock.json](browser/package-lock.json)。
 - 执行 `npm ci --prefix browser` 后，许可证、声明和所含第三方组件清单分别位于 `browser/node_modules/playwright-core/` 的 `LICENSE`、`NOTICE` 和 `ThirdPartyNotices.txt`。
 - Google Chrome 由使用者自行安装。仓库不分发 Chrome、网站服务、账号或登录资料。
 

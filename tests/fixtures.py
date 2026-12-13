@@ -28,13 +28,12 @@ class LocalCase(TestCase):
 class BrowserCase(LocalCase):
     def setUp(self):
         super().setUp()
-        self.use(patch.multiple(pc_browser, PROFILE=self.root / "profile", GEMINI_PROFILE=self.root / "cat"))
+        self.use(patch.object(pc_browser, "PROFILE", self.root / "profile"))
         for name in ("_find_adb", "shell", "adb", "launch", "wake_and_unlock", "set_ime", "dump_tree"):
             self.use(patch.object(duel, name, side_effect=AssertionError(name)))
         self.use(patch.multiple(server, _checking=False, _browser_sites={}, _browser_window=None,
                                 _job=dict(proc=None, mode="adb", log=[], run_id="", started=0, finished=0),
-                                _cat=dict(phase="", window=None, login=None, site={}, next_topic=0)))
-        self.addCleanup(server._close_cat)
+                                _cat=dict(phase="", site={}, next_topic=0)))
         self.addCleanup(server._close_window)
         config.save({"mode": "browser"})
 

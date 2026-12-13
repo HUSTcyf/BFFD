@@ -150,7 +150,7 @@
           <div class="block-head">
             <div>
               <h2 class="block-title" id="modeTitle">运行模式</h2>
-              <p class="block-desc" id="modeDesc">选择用哪种方式连接两个 AI。</p>
+              <p class="block-desc" id="modeDesc" role="status">选择用哪种方式连接两个 AI。</p>
             </div>
             <div class="seg" id="cfgMode" role="group" aria-label="运行模式">
               <button type="button" class="seg-btn" data-val="adb" aria-pressed="false">
@@ -164,42 +164,47 @@
             </div>
           </div>
           <div id="browserPanel" hidden>
-            <div class="web-steps">
-              <span><b>1</b>分别打开下方官网，在专用 Chrome 窗口登录</span>
-              <span><b>2</b>保持窗口打开，开局会清空两站新会话的草稿</span>
-              <span><b>3</b>检查连接，回到对话页开始</span>
+            <div id="extensionSetup">
+              <div class="web-steps">
+                <span><b>1</b>按安装指引启用开发者模式</span>
+                <span><b>2</b>点「加载已解压的扩展程序」选择下方目录</span>
+                <span><b>3</b>回到这里连接 Chrome</span>
+              </div>
+              <div class="extension-folder">
+                <button type="button" class="btn btn--ghost btn--sm" id="extensionsBtn">打开安装指引 ↗</button>
+                <input readonly id="extensionPath" aria-label="BFFD 扩展目录" value="browser/extension">
+                <button type="button" class="btn btn--ghost btn--sm" id="copyExtensionPath">复制路径</button>
+              </div>
             </div>
             <div class="web-providers">
               <article class="web-provider" data-site="deepseek">
                 <img src="assets/whale_avatar.png" alt="">
                 <div><h3>DeepSeek</h3><span>chat.deepseek.com</span></div>
-                <button type="button" class="btn btn--ghost btn--sm" aria-label="打开 DeepSeek 登录页">打开官网 ↗</button>
+                <button type="button" class="btn btn--ghost btn--sm" aria-label="打开 DeepSeek 官网">打开官网 ↗</button>
                 <p class="site-status" role="status">未检查</p>
               </article>
               <article class="web-provider" data-site="chatgpt">
                 <img src="assets/dragon_avatar.png" alt="">
                 <div><h3>ChatGPT</h3><span>chatgpt.com</span></div>
-                <button type="button" class="btn btn--ghost btn--sm" aria-label="打开 ChatGPT 登录页">打开官网 ↗</button>
+                <button type="button" class="btn btn--ghost btn--sm" aria-label="打开 ChatGPT 官网">打开官网 ↗</button>
                 <p class="site-status" role="status">未检查</p>
               </article>
             </div>
             <div class="web-actions">
-              <label class="toggle">
-                <input type="checkbox" id="cfgHeadless">
-                <span class="toggle-track"><span class="toggle-thumb"></span></span>
-                <span class="toggle-text">后台无窗口运行</span>
-              </label>
-              <button type="button" class="btn btn--ghost" id="visibleCheckBtn" hidden>切换到有窗口检查</button>
-              <button type="button" class="btn btn--ghost" id="closeWebBtn" hidden>关闭专用窗口</button>
-              <button type="button" class="btn btn--primary" id="checkWebBtn">检查连接</button>
+              <output id="netSpeed" title="检查时向 speed.cloudflare.com 下载最多 512 KiB，平均速度包含首包耗时，仅供参考">检查时同步测速 · 最多 512 KiB</output>
+              <div class="extension-actions">
+                <button type="button" class="btn btn--ghost" id="connectWebBtn">连接 Chrome</button>
+                <button type="button" class="btn btn--ghost" id="closeWebBtn" hidden>断开扩展</button>
+                <button type="button" class="btn btn--primary" id="checkWebBtn">检查连接</button>
+              </div>
             </div>
             <p class="web-notice" id="webNotice" role="status"></p>
             <details class="web-help">
               <summary>登录、验证与隐私</summary>
-              <p>专用窗口与日常 Chrome、手机 App 的登录状态相互独立。请核对域名，直接在官网完成登录和验证。BFFD 不接收密码或验证码。</p>
-              <p>登录信息由 Chrome 保存在项目的 .bffd-browser/ 中。请勿分享该目录。切换模式会保留本地记忆与历史，公开回复会转发给另一站，开启记忆后还会发送选中的事实。</p>
-              <p>在有窗口模式下，登录、检查和首次发送共用原标签页。官网要求验证时，请在原页面手动完成。单次检查最多等 60 秒，超时后窗口仍会保留，完成验证后再点检查即可。无需刷新网页。</p>
-              <p>切换运行模式、切换后台开关或手动停止对话会关闭专用窗口，请先保存其他标签页的内容。运行时请勿切换会话或编辑内容。只在获准的情况下使用自动转发。</p>
+              <p>仅在 BFFD 打开的普通 Chrome 中加载扩展。三站共用此窗口和 .bffd-browser/ 登录资料，各自使用独立标签。请勿分享此目录。旧版 Gemini 登录资料仍保留在 .bffd-gemini/。</p>
+              <p>核对官网域名后手动登录或完成验证，保持窗口打开。扩展不接收密码或验证码。检查只确认页面是否可用，同时从 Cloudflare 下载一次测速样本。</p>
+              <p>点击「开始对话」会清空两站新会话的草稿和待发附件。公开回复会转发给对方，开启记忆后会发送选中的事实。仅在获准时使用。运行中请勿编辑或切换会话。</p>
+              <p>断开扩展或停止对话会释放本机连接，保留窗口和标签。下次连接无需重新安装。</p>
             </details>
           </div>
         </section>
@@ -211,11 +216,10 @@
               <div><h2 id="museTitle" class="block-title">猫娘 · Gemini</h2>
                 <span class="block-desc">特邀出题与点评　/　gemini.google.com</span></div>
             </div>
-            <p class="block-desc">在普通 Chrome 手动登录，确认进入 Gemini 后关闭该窗口，再检查连接。登录资料独立保存，检查不会发送消息。</p>
+            <p class="block-desc">与两位对话者共用普通 Chrome。首次使用请在 Gemini 标签手动登录，保留窗口再检查。出题和点评按需使用。</p>
             <div class="muse-actions">
               <button class="btn btn--ghost btn--sm" id="geminiLogin">手动登录 Gemini ↗</button>
               <button class="btn btn--ghost btn--sm" id="geminiCheck">检查 Gemini</button>
-              <button class="btn btn--ghost btn--sm" id="geminiClose" hidden>关闭工作窗口</button>
               <span class="site-status" id="geminiStatus" role="status">未检查</span>
             </div>
             <div class="muse-options">
@@ -229,13 +233,18 @@
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
                 <span class="toggle-text">结束后自动点评</span>
               </label>
+              <label class="muse-timeout">每次等待
+                <input type="number" class="input input--num" id="cfgGeminiTimeout" min="30" max="900" step="30"
+                       aria-label="Gemini 每次等待秒数" title="每次出题或点评等待 30 到 900 秒，检测到完成后立即读取">
+                秒
+              </label>
             </div>
             <p id="searchInfo" class="block-desc">联网时请 Gemini 参考公开网页。勾选记忆后另开新对话发送你选中的摘录。候选题需要你选定并点击开始。</p>
             <p id="reviewInfo" class="block-desc">开启后，每局正常结束时将主题和双方公开发言节选发给 Gemini 点评一次。请避免在对话中输入敏感信息。</p>
             <details class="web-help"><summary>登录遇到问题？</summary>
-              <p>请勿在受控工作窗口尝试 Google 登录。关闭工作窗口，点击「手动登录 Gemini」打开普通 Chrome。只在官网操作，不用提供账号、验证码或 Cookie。遇到限制请暂停，勿连续尝试。</p>
-              <p>首次使用如遇「是否关联应用」提示，请在 Gemini 窗口自行选择。出题和点评均不需要关联其他应用。处理后会继续等本次回复，请勿重复发送。</p>
-              <p>登录保存在 .bffd-gemini/，与日常浏览器和双人对话独立。出题与点评始终用可见窗口。使用受账号额度、网站规则及个性化设置影响。<a href="https://support.google.com/accounts/answer/7675428?hl=zh-Hans" rel="noopener noreferrer" target="_blank">Google 登录帮助 ↗</a></p>
+              <p>点「手动登录 Gemini」，在与双站共用的同一个普通 Chrome 窗口完成 Google 登录。保持标签打开，再点「检查 Gemini」。请勿向 BFFD 提供密码、验证码或 Cookie。遇到限制时请暂停。<a href="https://support.google.com/gemini/answer/13575153?hl=zh-Hans" rel="noopener noreferrer" target="_blank">可用地区 ↗</a></p>
+              <p>首次使用如遇「是否关联应用」提示，请在 Gemini 标签页自行选择。出题和点评均不需要关联其他应用。处理后会继续等本次回复，请勿重复发送。</p>
+              <p>三站共用 .bffd-browser/ 登录资料。原 .bffd-gemini/ 中的登录状态不会自动迁移。出题与点评受账号额度、网站规则及个性化设置影响。<a href="https://support.google.com/accounts/answer/7675428?hl=zh-Hans" rel="noopener noreferrer" target="_blank">Google 登录帮助 ↗</a></p>
             </details>
           </div>
           <figure class="muse-portrait">
@@ -334,13 +343,13 @@
             </label>
 
             <label class="field">
-              <span class="field-label">等待超时</span>
+              <span class="field-label">双站回复等待</span>
               <div class="stepper">
                 <button type="button" class="step-btn" data-step="-30">−</button>
                 <input type="number" id="cfgTimeout" class="input input--num" min="30" max="900" step="30">
                 <button type="button" class="step-btn" data-step="30">+</button>
               </div>
-              <span class="field-hint">秒。长文要调大</span>
+              <span class="field-hint">秒。Gemini 在上方单独设置</span>
             </label>
 
             <div class="field">

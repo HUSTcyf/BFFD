@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>连接普通 Chrome · BFFD</title>
+<style>
+  :root { color-scheme:dark }
+  body { margin:0; background:#101222; color:#f2f2ff; font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif }
+  main { max-width:640px; margin:auto; padding:clamp(22px,8vh,100px) 24px }
+  h1 { margin:8px 0; font-size:clamp(24px,5vw,34px) }
+  small { font-weight:600; letter-spacing:.08em; color:#ada7ff }
+  p { color:#b4bdd8; margin:6px auto 24px }
+  ol { padding-left:1.4em }
+  li { margin:22px 0; padding-left:4px }
+  li::marker { color:#a0beff; font-weight:bold }
+  div { display:flex; border:1px solid #424768; border-radius:12px; background:#1b2036; padding:8px; margin-top:10px }
+  input { min-width:0; flex:1; background:transparent; border:0; color:#ccdfff; padding:0 6px; font:14px monospace }
+  button { background:#334675; color:#fff; border:0; border-radius:8px; padding:9px 15px; cursor:pointer }
+  button:hover { background:#465f98 }
+  footer { border-top:1px solid #363b56; margin-top:32px; padding-top:16px; font-size:14px; color:#adb5ce }
+</style>
+<main>
+  <small>BFFD　/　首次设置</small>
+  <h1>在这个 Chrome 窗口加载扩展</h1>
+  <p>ChatGPT、DeepSeek 和 Gemini 会在这个窗口中使用各自的标签页。保留已登录的网页即可。</p>
+  <ol>
+    <li>新开一个标签，把以下地址粘贴到地址栏，按回车。
+      <div><input aria-label="扩展管理地址" readonly value="chrome://extensions"><button>复制地址</button></div>
+    </li>
+    <li>启用「开发者模式」，点「加载已解压的扩展程序」，选择下面的文件夹。
+      <div><input aria-label="扩展目录" id="folder" readonly><button>复制路径</button></div>
+    </li>
+    <li>看到「BFFD · 普通 Chrome 连接」后，回到控制台点「检查连接」。若需要登录，请在官网手动完成，再检查一次。</li>
+  </ol>
+  <footer>已安装过扩展时，只需在扩展卡片中点「重新加载」。断开扩展不会关闭官网。请勿将扩展加载到日常浏览器资料中。</footer>
+</main>
+<script>
+  const folder = decodeURIComponent(new URL('./extension',location.href).pathname);
+  document.getElementById('folder').value = /^\/[A-Za-z]:\//.test(folder) ? folder.slice(1).replaceAll('/', '\\') : folder;
+  for (const button of document.querySelectorAll('button')) {
+    const label=button.textContent;
+    button.onclick=async()=>{
+      const input=button.previousElementSibling;
+      input.select();
+      try { await navigator.clipboard.writeText(input.value); button.textContent='已复制'; }
+      catch { button.textContent='请手动复制'; }
+      setTimeout(()=>button.textContent=label,1800);
+    };
+  }
+</script>
+</html>

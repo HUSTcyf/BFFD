@@ -14,7 +14,7 @@ _write_lock = threading.Lock()
 DEFAULTS: dict = {
     # ---- 对话 ----
     "mode": "adb",  # 旧配置继续使用手机。browser 仅操作本机 Chrome。
-    "browser_headless": False,  # 首次使用显示官网窗口，方便用户在同一页完成验证。
+    "browser_headless": False,  # 兼容旧配置读取，普通 Chrome 始终有窗口。
     "topic": "",
     "max_rounds": 5,
     "starter": "deepseek",
@@ -23,6 +23,7 @@ DEFAULTS: dict = {
     "auto_converge": True,
     "gemini_search": True,
     "gemini_review": False,
+    "gemini_timeout": 300,  # Gemini 每次生成，出题和点评共用，单位为秒。
     "wait_timeout": 180,
     # ---- 记忆 ----
     "top_k": 6,
@@ -44,10 +45,14 @@ def merge(cfg: dict, patch: dict) -> None:
             raise ValueError(f"{key} 的类型无效")
         if key in ("max_rounds", "wait_timeout", "top_k", "max_fact_len", "history_keep") and value < 1:
             raise ValueError(f"{key} 必须是正整数")
+        if key == "gemini_timeout" and not 30 <= value <= 900:
+            raise ValueError("Gemini 等待时间必须为 30 到 900 秒")
         if key == "starter" and value not in ("deepseek", "chatgpt"):
             raise ValueError("发起方必须是 deepseek 或 chatgpt")
         if key == "mode" and value not in ("adb", "browser"):
             raise ValueError("运行模式必须是 adb 或 browser")
+        if key == "browser_headless":
+            continue
         if key == "ui":
             if any(type(v) not in (float, int) for k, v in value.items() if k in DEFAULTS["ui"]):
                 raise ValueError("外观设置必须是数值")

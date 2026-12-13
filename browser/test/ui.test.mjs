@@ -38,10 +38,12 @@ async function panel(t, {runs=[], job={running:false}, config={}, sites={}, conn
         await check(state);
         return route.fulfill({json:{ok:true, sites:state.browser.sites}});
       }
-      if (['/api/browser/close','/api/browser/login'].includes(pathname)) {
-        state.browser = {window_open:pathname.endsWith('/login'), sites:{}};
+      if (['/api/browser/close','/api/browser/connect','/api/browser/login','/api/browser/extensions'].includes(pathname)) {
+        if (pathname.endsWith('/connect')) state.browser.window_open=true;
+        if (pathname.endsWith('/close')) state.browser={window_open:false,sites:{}};
         return route.fulfill({json:{ok:true}});
       }
+      if (pathname === '/api/gemini/login') return route.fulfill({json:{ok:true}});
       if (pathname === '/api/gemini/preview') return route.fulfill({json:{choices}});
       if (pathname === '/api/gemini/topics') return route.fulfill({json:{topics:[question], sources:[]}});
       if (pathname === '/api/start') return route.fulfill({json:{ok:true}});
@@ -489,6 +491,29 @@ test('选题、编辑和回车不发送，手动与 Gemini 草稿分开，点击
   assert.deepEqual(requests('/api/start'), [{topic:'修改后的开场',mode:'browser',use_memory:true,gemini_review:false,share_topic:true}]);
 });
 
+test('Gemini 检查断线时提示本地服务，重连只读取状态，不重复操作', async t => {
+  const {page,el,posts}=await panel(t);
+  await el('#navSettings').click();
+  await page.route(home + '/api/state', route => route.abort(), {times:1});
+  await el('#geminiCheck').click(); // 未匹配的 POST 由测试环境断开
+  await el('#geminiStatus').filter({hasText:/本地服务.*server\.py/}).waitFor();
+  assert.ok(await el('#geminiLogin').isDisabled());
+  await el('#geminiLogin:enabled').waitFor();
+  assert.equal(await el('#geminiStatus').innerText(),'未检查');
+  assert.deepEqual(posts,[['/api/gemini/check',{}]]);
+});
+
+test('Gemini 在已连接的普通 Chrome 登录，不关闭或锁住其他站点', async t => {
+  const {page,el,state,posts}=await panel(t,{connected:true});
+  state.gemini={window_open:true,site:{status:'login',message:'需要登录'}};
+  await page.reload();
+  await el('#navSettings').click();
+  await el('#geminiLogin').click();
+  await el('#geminiCheck:enabled').waitFor();
+  assert.ok(await el('#checkWebBtn').isEnabled());
+  assert.deepEqual(posts,[['/api/gemini/login',{}]]);
+});
+
 test('无记忆模式不取摘录，变更取材选项后旧题不能冒充新候选', async t => {
   const {el,requests} = await panel(t,{config:{use_memory:false}});
   await el('[data-kind=gemini]').click();
@@ -574,38 +599,113 @@ test('不同大小的 PC 窗口、竖屏与矮屏可使用题框和候选面板'
   }
 });
 
-test('设置页 · 后台 403 可切换到有窗口检查，等待中显示站点，不启动对话', async t => {
-  const {wait:done, release:finish} = pending();
-  const sites = {deepseek:ready,chatgpt:{status:'forbidden',message:'403'}};
-  const {page,el,posts} = await panel(t,{config:{browser_headless:true},sites,check: async state => {
-    state.browser = {checking:true, sites:{deepseek:ready, chatgpt:{status:'verifying',message:'等待验证'}}};
-    await done;
-    state.browser = {window_open:true, sites:{deepseek:ready,chatgpt:ready}};
-  }});
-  t.after(finish);
-
+test('验证时只回普通 Chrome 原标签，三站均不切换驱动、不自动检查', async t => {
+  const {el,posts}=await panel(t,{connected:true,sites:{deepseek:ready,chatgpt:{status:'challenge'}}});
   await el('#navSettings').click();
-  await el('[data-status="forbidden"]').waitFor({timeout: 3000});
-  const open = page.getByRole('button', {name: '切换到有窗口检查'});
-  assert.equal(await open.isVisible(), true);
-  await open.click();
-  await el('[data-site="chatgpt"] [data-status="verifying"]').waitFor({timeout: 5000});
-  assert.equal(await el('#cfgHeadless').isChecked(), false);
-  assert.equal(await el('#checkWebBtn').isDisabled(), true);
-  finish();
-  await el('[data-site="chatgpt"] [data-status="ready"]').waitFor({timeout: 3000});
-  assert.equal(await open.isVisible(), false);
-  assert.deepEqual(posts.map(([path])=>path), ['/api/config', '/api/browser/check']);
-  const close = page.getByRole('button', {name: '关闭专用窗口'});
-  assert.equal(await close.isVisible(), true);
-  await close.click();
-  await close.waitFor({state: 'hidden', timeout: 2000});
-  await el('[data-site="chatgpt"] button').click();
-  await close.waitFor({state: 'visible', timeout: 2000});
-  assert.match(await el('#webNotice').innerText(), /保持.*打开/);
+  assert.match(await el('#modeDesc').innerText(),/普通 Chrome/);
+  assert.match(await el('#webNotice').innerText(),/原标签/);
+  const help=await el('#musePanel details').textContent();
+  assert.match(help,/同一.*Chrome/);
+  assert.doesNotMatch(help,/确认关闭|退出窗口|登录保存在 .bffd-gemini/);
+  await el('[data-site=chatgpt] button').click();
+  await el('#checkWebBtn:enabled').waitFor();
+  assert.deepEqual(posts,[['/api/browser/login',{site:'chatgpt'}]]);
+});
+
+test('点击检查才并行测速，测速失败不改变两站结果', async t => {
+  const {wait, release} = pending();
+  t.after(release);
+  const {page,el,posts}=await panel(t,{check:async s=>{
+    await wait;
+    s.browser.sites={deepseek:ready,chatgpt:ready};
+  }});
+  let probes = 0;
+  await page.route('https://speed.cloudflare.com/__down?*', r=>{
+    assert.equal(r.request().headers().referer,undefined);
+    assert.equal(r.request().headers().cookie,undefined);
+    if (++probes > 1) return r.abort();
+    return r.fulfill({body:Buffer.alloc(524288),headers:{'Access-Control-Allow-Origin':'*'}});
+  });
+  await el('#navSettings').click();
+  assert.equal(probes,0);
+  await el('#checkWebBtn').click();
+  await el('#netSpeed').filter({hasText:/\d+ ms.*\d+(\.\d+)? Mbps/}).waitFor();
+  assert.ok(await el('#checkWebBtn').isDisabled());
+  release();
+  await el('#checkWebBtn').click();
+  await el('#netSpeed').filter({hasText:'测速失败'}).waitFor();
+  await el('#device').filter({hasText:'2 / 2 就绪'}).waitFor();
+  assert.equal(probes,2);
+  assert.deepEqual(posts.map(([p])=>p),['/api/browser/check','/api/browser/check']);
+});
+
+test('首次连接展示扩展步骤、断开只解除连接，窄屏不溢出', async t => {
+  const {page,el,posts} = await panel(t,{config:{browser_headless:true}});
+  await el('#navSettings').click();
+  await el('#extensionsBtn').click();
+  await el('#connectWebBtn').click();
+  await el('#closeWebBtn').waitFor();
+  assert.match(await el('#modeDesc').innerText(), /普通 Chrome.*已连接|已连接.*普通 Chrome/);
+  assert.equal(await el('#cfgHeadless').count(),0);
+  await el('#closeWebBtn').click();
+  await el('#connectWebBtn').waitFor();
+  assert.deepEqual(posts.map(([p])=>p), ['/api/browser/extensions','/api/browser/connect','/api/browser/close']);
   for (const width of [320, 640, 1366, 1920]) {
     await page.setViewportSize({width, height: 768});
     assert.equal(await el('.settings-scroll').evaluate(el => el.scrollWidth <= el.clientWidth), true);
   }
-  assert.deepEqual(posts.slice(2).map(([path])=>path), ['/api/browser/close', '/api/browser/login']);
+});
+
+test('Gemini 等待单独保存，旧配置采用五分钟且不改双站设置', async t => {
+  const {page,el,requests}=await panel(t,{config:{wait_timeout:90}});
+  await el('#navSettings').click();
+  const field=el('#cfgGeminiTimeout');
+  assert.equal(await field.count(),1);
+  assert.equal(await field.inputValue(),'300');
+  for (const [value,expected] of [['450',450],['1200',900],['5',30]]) {
+    const saved=page.waitForResponse(home+'/api/config');
+    await field.fill(value);
+    await field.blur();
+    await saved;
+    assert.equal(await field.inputValue(),String(expected));
+    assert.deepEqual(requests('/api/config').at(-1),{gemini_timeout:expected});
+  }
+  await page.reload();
+  await el('#navSettings').click();
+  assert.equal(await field.inputValue(),'30');
+  assert.equal(await el('#cfgTimeout').inputValue(),'90');
+});
+
+test('调整轮数和外观只保存当前改动，保留另一窗口设置的 Gemini 等待时间', async t=>{
+  const {el,page,state,requests}=await panel(t);
+  await el('#navSettings').click();
+  state.config.gemini_timeout=750;
+  state.config.wait_timeout=480;
+  for (const [target,value] of [['#cfgRounds','8'],['#cfgBg','45']]) {
+    const saved=page.waitForResponse(home+'/api/config');
+    await el(target).evaluate((node,n)=>{node.value=n;node.dispatchEvent(new Event('change'))},value);
+    await saved;
+  }
+  assert.deepEqual(requests('/api/config'),[{max_rounds:8},{ui:{bg_strength:.45}}]);
+  assert.equal(state.config.wait_timeout,480);
+  assert.equal(state.config.gemini_timeout,750);
+});
+
+test('Gemini 等待设置保存失败时不会带着旧值出题，核对后才可重试', async t => {
+  const {page,el,requests} = await panel(t,{config:{gemini_timeout:360,use_memory:false}});
+  await page.route(home + '/api/config', route =>
+    route.fulfill({status:400,json:{ok:false,error:'未能写入设置'}}), {times:1});
+  await el('#navSettings').click();
+  await el('#cfgGeminiTimeout').fill('680');
+  await el('#navChat').click();
+  await el('[data-kind=gemini]').click();
+  const finished = page.waitForResponse(home + '/api/state');
+  await el('#generateTopics').click();
+  await finished;
+  assert.deepEqual(requests('/api/gemini/topics'),[]);
+  await el('#topicStatus').filter({hasText:'设置未保存'}).waitFor();
+  assert.equal(await el('#cfgGeminiTimeout').inputValue(),'360');
+  await el('#generateTopics').click();
+  await el('#topicOptions button').waitFor();
+  assert.equal(requests('/api/gemini/topics').length,1);
 });

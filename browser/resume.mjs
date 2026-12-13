@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
 import {ChatTab, providers, WebError} from './driver.mjs';
-import {bindComposer} from './composer.mjs';
+import {bindComposer} from './extension/composer.mjs';
 
 const normalize = s => s.normalize('NFKC').replace(/[\s\u200b\ufeff]+/gu, '');
 const fingerprint = s => createHash('sha256').update(s).digest('hex');
@@ -67,7 +67,7 @@ async function fromSidebar(pages, site, topic, expected) {
     .includes(new URL(p.url()).pathname));
   if (homes.length !== 1) fail(site,'请在专用窗口中选中当时的原会话，再点「恢复对话」');
   const page = homes[0];
-  const links = await page.evaluate(({home,prefix}) => {
+  const links = page.sidebar ? await page.sidebar(site) : await page.evaluate(({home,prefix}) => {
     const links = document.querySelectorAll('a[href]');
     return [...links].filter(a => a.origin === home && a.pathname.startsWith(prefix) &&
       !a.closest('main,.ds-message,.markdown,[data-message-author-role]'))

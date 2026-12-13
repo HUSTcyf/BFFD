@@ -1,4 +1,4 @@
-# BFFD 2.0 实现与接口
+# BFFD 2.1 实现与接口
 
 [返回首页](../README.md) · [使用指南](USAGE.md) · [测试与验收](TESTING.md)
 
@@ -9,9 +9,9 @@
   └─ HTTP → server.py（127.0.0.1）
                ├─ 配置、历史、记忆  → config.py / runs.py / memory.py
                ├─ 对话子进程        → duel.py → convergence.py 或 game.py
-               │                         ├─ PC    → pc_browser.py ⇄ Node worker ⇄ Chrome
+               │                         ├─ PC    → pc_browser.py ⇄ Node ⇄ 本地扩展 ⇄ 双站标签
                │                         └─ 手机  → PhoneSession → ADB → 两个 App
-               └─ 出题、点评        → gemini.py → 独立 Node worker ⇄ Gemini Chrome
+               └─ 出题、点评        → gemini.py → 同一连接 ⇄ Gemini 标签
 ```
 
 1. [web/app.js](../web/app.js) 等待设置队列保存完毕，再把题目、运行模式和点评选择发给 [server.py](../server.py)。Gemini 题额外传递本局记忆开关和 `share_topic`。选择候选不触发开局。
@@ -20,28 +20,37 @@
 4. 普通对话共用 `submit → receive → assess`。回复通过校验后先保存公开正文和发言人，再判断是否转发。对端提交失败时，上一个已确认的回复仍能用于恢复。
 5. 日志线程读完输出并等待子进程退出，再更新结束时间和异常记录。开启点评时按本次 ID 读取成功记录，最多点评一次。日志、最终状态和点评交接期间不能启动下一局。
 
-[web/index.html](../web/index.html) 和 [web/style.css](../web/style.css) 直接由服务端提供。聊天、设置和候选面板按可用高度分别滚动。前端运行时每 1.5 秒拉取状态，按请求顺序丢弃迟到的旧响应。配置写入串行执行，轮询不覆盖保存中的新值。新任务尚未建档时先显示新题目和零轮，避免短暂串入上一局的消息和日志。
+[web/index.html](../web/index.html) 和 [web/style.css](../web/style.css) 直接由服务端提供。聊天、设置和候选面板按可用高度分别滚动。前端运行时每 1.5 秒拉取状态，按请求顺序丢弃迟到的旧响应。设置按字段依次写入，轮询不覆盖保存中的新值。若待处理的保存请求失败，开局、恢复、初始化记忆和 Gemini 出题会先停止，显示已保存的设置，等待人工核对。新任务尚未建档时先显示新题目和零轮，避免短暂串入上一局的消息和日志。
 
 ## PC 网页驱动
 
 ### 进程与标签页
 
-[pc_browser.py](../pc_browser.py) 启动 [browser/worker.mjs](../browser/worker.mjs)，通过标准输入输出逐行交换 JSON。工作进程只支持预定义操作。每个进程持有一个独立的 Playwright 持久化浏览器上下文。双站与 Gemini 禁止互用，用户资料分别位于 `.bffd-browser/` 和 `.bffd-gemini/`。
+[pc_browser.py](../pc_browser.py) 通过标准输入输出与 [relay.mjs](../browser/relay.mjs) 逐行交换 JSON。[worker.mjs](../browser/worker.mjs) 负责三站操作，浏览器端只执行[随扩展安装的代码](../browser/extension/background.mjs)。登录、验证、检查和收发共用普通 Chrome 及 `.bffd-browser/` 资料。旧版 `.bffd-gemini/` 留在本地。生产代码不启用远程调试或 Playwright。
 
 | 场景 | 资源归属 |
 |---|---|
-| 控制台有窗口模式 | 服务端保留双站工作进程。空闲时服务端使用管道，运行时把同一对管道交给 `pc_browser.py _task` 子进程，普通日志另走 stderr |
-| 后台运行或独立命令 | 当前操作自行启动并回收工作进程。后台检查不提供人工登录或历史恢复 |
-| 手机 ADB | 子进程直接执行手机流程。停止时服务端尝试恢复开局前的输入法 |
-| Gemini | 普通 Chrome 完成手动登录并退出后，可见工作窗口才能接手同一资料。每次提问使用尚未发送过的页面 |
+| 控制台 | 服务端保留一个连接。空闲时服务端使用管道，运行时交给 `pc_browser.py _task` 子进程，普通日志另走 stderr |
+| 登录与检查 | 未配对时可以直接打开官网登录。连接后仅在配对窗口中查找官网标签，需要时补开页面。同一站有多个匹配首页时要求人工选择 |
+| Gemini | 复用连接，每次提问使用尚未发送过的页面。出题、点评、双站检查和转发按任务互斥 |
+| 独立命令 | 每个命令单独连接并在退出时断开。控制台使用中请先断开扩展 |
+| 手机 ADB | 对话子进程直接使用手机。停止时尝试恢复开局前的输入法 |
 
-双站的首页标签与初始化记忆用的历史标签分别维护。已用于提交的标签不再承载新主题。人工关掉一个标签时，下次打开只补缺少的页面。若关闭最后的工作窗口，Node 会结束输入循环。手动停止 PC 任务后，服务端关闭原驱动，避免残留回复进入下一次请求。
+双站首页、记忆初始化使用的原会话和本轮已提交的标签分开管理。每次预检都重新检查候选标签的唯一性，即使同一个窗口刚通过检查。多个匹配项会阻止新局清理和发送。扩展核对窗口 ID、站点、顶层文档 ID 和每次绑定的标识。只在隔离环境使用固定的网页操作。已提交的页面发生刷新、被关闭或被移到另一窗口时中止本轮。断开扩展、手动停止网页任务或退出服务后保留 Chrome 和官网标签。
+
+### 本机配对与断线
+
+1. [channel.mjs](../browser/channel.mjs) 在 `127.0.0.1` 申请临时端口，生成 256 位随机令牌。普通 Chrome 打开一次性配对页，令牌只放在 URL 片段里。[配对脚本](../browser/extension/connect.js) 随即移除片段，将令牌交给扩展。当还有其他标签时，扩展只关闭自己的临时页。
+2. 本机通道校验 Host、扩展来源、令牌和请求格式，限制请求体到 8 MiB。每个通道只接受一次 `/connect`。扩展通过 `/poll` 串行取指令，用序号交回结果。未确认的操作不会自动重放。
+3. 空闲轮询约 6.5 秒返回一次。从扩展 1.0.1 起，仅在连接存在时调用 `chrome.windows.get` 核对原窗口，避免[扩展服务工作线程空闲休眠](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle)。这一步不会查询各站内容。关掉配对窗口、轮询中断或 16 秒未回报会释放连接。恢复前先在原页核实最后一条消息。
+4. [测试驱动](../browser/test/worker.mjs) 只在离线回归中使用 Playwright。实际扩展的端到端测试也使用临时 Chrome 资料和模拟页面。
 
 ### 预检、清空与发送
 
-- [driver.mjs](../browser/driver.mjs) 跟踪主文档的导航和响应。登录、检查、首发尽可能复用同一文档。403 页面不操作编辑器，等待用户验证的窗口期为可见模式 60 秒、后台 20 秒。明确拒绝、429 或其他访问异常按状态返回。子框架成功不代表主文档可用。
+- [driver.mjs](../browser/driver.mjs) 检查主文档的导航响应、验证页标识和编辑器。遇到验证页、明确拒绝、429 或其他访问异常时停止并返回状态。用户在原页完成验证后再点检查。程序不会为通过验证反复刷新网页。
+- 仅前端手动检查双站时并行请求一次 Cloudflare 测速样本，禁用凭据、缓存、来源页和重定向。测速不占用任务锁。控制台与本地服务失联时只重试 `GET /api/state`，不重放写入。
 - 只有控制台 PC 新局会传 `newRun`。已进入历史的标签保持原样。若首页地址下仍有旧消息，只尝试换一次空白页。两边状态都为 `ready` 或 `draft` 后，才允许清空新页文字和待发附件。清理后重复检查空框和零条消息，重新出现的草稿会阻止发送。检查、历史同步、恢复、记忆初始化、CLI 和 Gemini 没有这项清理行为。
-- [composer.mjs](../browser/composer.mjs) 在当前文档中绑定适配器，每个操作复核来源、路径和页面状态。第一次写入前复查两站。填入后校验编辑框、完整文本和消息数，最多等 8 秒确认唯一可用的发送按钮。提交前再核对同一按钮，只点一次。DeepSeek 的无标签圆形按钮还需符合输入前后的状态变化。
+- [composer.mjs](../browser/extension/composer.mjs) 在当前文档中绑定适配器，每个操作复核来源、路径和页面状态。第一次写入前复查两站。填入后校验编辑框、完整文本和消息数，最多等 8 秒确认唯一可用的发送按钮。提交前再核对同一按钮，只点一次。DeepSeek 的无标签圆形按钮还需符合输入前后的状态变化。
 - ChatGPT 首发可从首页经过 `/c/local-chatgpt%3A<UUID>` 进入正式会话。仅允许本次提交后、同一文档中的一个临时 ID。临时地址不写进历史，也不作为可恢复地址。等待建档占用本轮时限。回到首页、文档刷新、会话替换或问题回显不符时停止，绝不自动重发。
 
 ### 如何认定回复结束
@@ -82,7 +91,9 @@ DeepSeek 的思考和正文可能都是 `.ds-markdown`，优先读取明确标�
 ## Gemini 与游戏
 
 - [gemini.py](../gemini.py) 在本地把可用摘录转换成短 ID，服务端按本次选择重新查找内容。预览过期、选择无效或包含疑似敏感信息时不使用该内容。联网取材只用通用词和自拟玩法，启用记忆时另开对话改写。`sources` 是经过格式筛选的链接，`inspiration` 是内置玩法来源。
-- [browser/gemini.mjs](../browser/gemini.mjs) 检查登录标识、弹窗、草稿和会话状态。核对问题时剔除读屏用的重复标题，保留实际问题全文。首次出现关联应用选择时等待用户手动处理，继续读取同一次回复。
+- [browser/extension/gemini.mjs](../browser/extension/gemini.mjs) 检查登录标识、弹窗、草稿和会话状态。核对问题时剔除读屏用的重复标题，保留实际问题全文。首次出现关联应用选择时等待用户手动处理，继续读取同一次回复。
+- 扩展 1.0.2 会排除思考区、代码块和隐藏内容中的复制按钮。既识别回复操作栏的专用按钮，也兼容同一回答下的复制、评价和重新生成按钮组合。找不到 Markdown 容器时只接受唯一的模型正文区域。读取仍需匹配本次提问、同一文档、唯一问题与回答，以及稳定的正文。
+- Gemini 的 `gemini_timeout` 默认 300 秒，配置接受 30–900 的整数。每次提交后分别计时，双站保留 `wait_timeout`。Python 的进程看门狗另给预检与通信留出时间。若超时，驱动报告最后看到的阶段，包括提问回显、仍在生成、回复操作栏、正文或稳定性。错误只包含固定提示，不写入部分回复或网页原文。
 - 服务端只在控制台新局成功退出、对应记录已完成且没有旧点评时尝试点评。主题最多 180 字符，最多 50 条模型发言，正文按条数平分 3600 字符的节选预算。失败信息只写入 `review`，不会改变胜负、对话状态或重发本局。
 - [game.py](../game.py) 的 `guess_model` 是可选独立交卷协议。前面轮次只转发处理过的公开发言，最后两轮分别收卷。收齐才一起落盘，按第一行的明确单选判断模型系列。Gemini 生成的普通玩法走常规对话，不自动套用独立交卷规则。
 
@@ -105,10 +116,12 @@ DeepSeek 的思考和正文可能都是 `.ds-markdown`，优先读取明确标�
 |---|---|
 | `GET /api/state` | 设置、记忆卡片、历史及版本、任务和最近 200 行日志、Gemini 和当前模式连接信息 |
 | `GET /api/runs/<id>` | 读取单条记录。无效或不存在的 ID 返回 404 |
-| `POST /api/config` | 设置补丁。切换模式或后台开关会关闭双站工作窗口 |
-| `POST /api/browser/login` | `site` 取 `deepseek` 或 `chatgpt`，仅打开官网 |
-| `POST /api/browser/check`、`/api/browser/close` | 检查两站或关闭双站工作窗口 |
-| `POST /api/gemini/login`、`/api/gemini/check`、`/api/gemini/close` | 启动手动登录、检查或关闭工作窗口 |
+| `POST /api/config` | 保存设置补丁。切换运行模式会断开扩展，旧字段 `browser_headless` 不再控制浏览器 |
+| `POST /api/browser/extensions` | 用普通 Chrome 打开本机安装指引，返回扩展目录路径。加载和更新扩展由用户完成 |
+| `POST /api/browser/connect` | 连接普通 Chrome，仅配对，不检查官网 |
+| `POST /api/browser/login`、`/api/browser/manual-login` | `site` 取 `deepseek` 或 `chatgpt`。打开或前置官网标签，后者为兼容旧版保留 |
+| `POST /api/browser/check`、`/api/browser/close` | 连接并只读检查双站，或断开整个扩展连接，保留所有官网标签 |
+| `POST /api/gemini/login`、`/api/gemini/check`、`/api/gemini/close` | 打开或前置 Gemini、只读检查、清除 Gemini 状态。三站共用同一个窗口 |
 | `POST /api/gemini/preview` | 只返回本地可选摘录，按站点分组 |
 | `POST /api/gemini/topics` | 布尔值 `use_memory`、`web_search`。使用记忆时还需 `selected`，分别给两个站点传 ID 列表。批次结束后冷却 30 秒 |
 | `POST /api/start` | `topic`、`mode`、`gemini_review` 和可选的本局覆盖项。独立交卷使用 `game=guess_model` 和 `exchanges`（每人 1–4 次） |

@@ -8,7 +8,7 @@ import sys
 import threading
 from contextlib import closing, redirect_stdout
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import config
 import duel
@@ -21,7 +21,7 @@ from tests.fixtures import BrowserCase, FACTS, LINKS, READY, legacy
 
 class BrowserTests(BrowserCase):
     def test_only_starting_a_new_run_can_request_draft_cleanup(self):
-        browser = pc_browser.BrowserSession(headless=False)
+        browser = pc_browser.BrowserSession()
         with patch.object(browser, "request", return_value={"sites":READY}) as wire, \
                 patch.dict(os.environ, BFFD_UI_BROWSER="1"), redirect_stdout(io.StringIO()):
             browser.inspect()
@@ -56,13 +56,43 @@ class BrowserTests(BrowserCase):
     def test_legacy_and_validation(self):
         config.CONFIG_FILE.write_text('{"max_rounds": 8}', encoding="utf-8")
         self.assertEqual(config.get("mode"), "adb")
-        self.assertFalse(pc_browser.BrowserSession().headless)
-        config.save({"browser_headless": True})
-        self.assertTrue(pc_browser.BrowserSession().headless)
+        self.assertFalse(config.save({"browser_headless": True})["browser_headless"])
         for invalid in [{"mode": "chrome"}, {"mode": False}, {"browser_headless": 1}]:
             with self.assertRaises(ValueError):
                 config.save(invalid)
         self.assertEqual(config.get("max_rounds"), 8)
+
+    def test_commands_do_not_forward_chrome_profile_or_launch_flags(self):
+        browser = pc_browser.BrowserSession()
+        with patch.object(browser, "request", return_value={"sites": READY}) as wire:
+            browser.login("chatgpt")
+            browser.inspect()
+            browser.gemini("check")
+        for call in wire.call_args_list:
+            self.assertFalse({"profile", "chrome", "headless"}.intersection(call.kwargs))
+
+    def test_gemini_timeout_is_per_request(self):
+        # 旧配置只有双方的等待时间，Gemini 仍应有自己的默认值。
+        config.CONFIG_FILE.write_text('{"wait_timeout": 90}', encoding="utf-8")
+        browser = pc_browser.BrowserSession()
+        with patch.object(browser, "request") as request:
+            for seconds in (300, 30, 600, 900):
+                if seconds != 300:
+                    config.save({"gemini_timeout": seconds})
+                browser.gemini("ask", "虚构点评")
+                args = request.call_args.kwargs
+                self.assertEqual(args["timeout"], seconds)
+                self.assertGreater(args["budget"], seconds)
+            browser.gemini("check")
+            self.assertLess(request.call_args.kwargs["budget"], 300)
+        self.assertEqual(config.get("wait_timeout"), 90)
+
+    def test_gemini_timeout_validation(self):
+        config.save({"gemini_timeout": 540})
+        for bad in (29, 901, False, 3.5, "600", None):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                config.save({"gemini_timeout": bad})
+        self.assertEqual(config.get("gemini_timeout"), 540)
 
     def test_non_provider_urls_cannot_be_opened(self):
         for bad in [None, 42, "http://chatgpt.com/c/abc", "https://chatgpt.com:9000/c/abc",
@@ -74,8 +104,7 @@ class BrowserTests(BrowserCase):
 
     def test_login_only_opens_official_sites_in_own_profile(self):
         sites = [(key, home + "/", pc_browser.PROFILE) for key, (_, home, _) in pc_browser.SITES.items()]
-        sites.append(("gemini", "https://gemini.google.com/app", pc_browser.GEMINI_PROFILE))
-        self.assertNotEqual(pc_browser.PROFILE, pc_browser.GEMINI_PROFILE)
+        sites.append(("gemini", "https://gemini.google.com/app", pc_browser.PROFILE))
         with patch.object(pc_browser, "chrome_path", return_value="chrome"), \
                 patch.object(pc_browser, "BrowserSession", side_effect=AssertionError("登录不接管 Chrome")), \
                 patch.object(pc_browser.subprocess, "Popen") as popen:
@@ -87,6 +116,15 @@ class BrowserTests(BrowserCase):
                 self.assertNotRegex(" ".join(argv), "remote-debugging|automation|headless")
             self.assertRaises(ValueError, pc_browser.open_login, "https://example.org")
             self.assertEqual(popen.call_count, 3)
+
+    def test_extensions_setup_opens_local_instructions_in_the_shared_profile(self):
+        with patch.object(pc_browser, "chrome_path", return_value="chrome"), \
+                patch.object(pc_browser.subprocess, "Popen") as popen:
+            pc_browser.open_login("extensions")
+            argv = popen.call_args.args[0]
+            self.assertIn("--user-data-dir=" + str(pc_browser.PROFILE), argv)
+            self.assertEqual(argv[-1], (pc_browser.ROOT / "browser/install.html").as_uri())
+            self.assertTrue((pc_browser.ROOT / "browser/install.html").is_file())
 
     def test_preflight_stops_before_seed_or_send(self):
         for status, message in [("login", "请登录"), ("draft", "有未发送的文字")]:
@@ -105,7 +143,7 @@ class BrowserTests(BrowserCase):
                 self.assertIn("ChatGPT · " + message, out.getvalue())
                 self.assertIn("未发送任何消息", out.getvalue())
                 if status == "draft":
-                    self.assertIn("专用 Chrome", out.getvalue())
+                    self.assertIn("普通 Chrome", out.getvalue())
                     self.assertNotIn("检查连接", out.getvalue())
 
     def test_failed_first_send_is_not_an_unsent_preflight(self):
@@ -154,7 +192,7 @@ class BrowserServerTests(BrowserCase):
 
     def test_state_and_control_without_phone(self):
         self.assertIsNone(self.call("/api/state")["device"])
-        with patch.object(pc_browser, "BrowserSession") as session:
+        with patch.object(pc_browser, "BrowserSession") as session, patch.object(pc_browser, "open_login"):
             window = session.return_value.__enter__.return_value
             window.inspect.return_value = READY
             self.call("/api/browser/login", {"site": "chatgpt"})
@@ -172,6 +210,30 @@ class BrowserServerTests(BrowserCase):
             self.call("/api/memory/init", {"histories": LINKS})
             self.assertEqual(start.call_args.args[0], ["pc_browser.py", "init", LINKS["chatgpt"], LINKS["deepseek"]])
             self.assertEqual(start.call_args.kwargs["mode"], "browser")
+
+    def test_three_sites_share_the_same_connection_and_stay_open_after_login(self):
+        with patch.object(pc_browser, "BrowserSession") as session, patch.object(pc_browser, "open_login"):
+            window = session.return_value.__enter__.return_value
+            window.inspect.return_value = READY
+            window.gemini.return_value = {"site":READY["chatgpt"]}
+            for path, body in [("/api/browser/login", {"site":"chatgpt"}),
+                               ("/api/browser/login", {"site":"deepseek"}), ("/api/gemini/login", {})]:
+                self.assertTrue(self.call(path, body)["ok"])
+            self.assertEqual(self.call("/api/browser/check", {})["sites"], READY)
+            self.assertEqual(self.call("/api/gemini/check", {})["site"]["status"], "ready")
+            self.assertEqual(session.call_count, 1)
+            self.assertEqual(self.call("/api/state")["browser"]["driver"], "extension")
+            self.call("/api/browser/close", {})
+            self.assertFalse(self.call("/api/state")["gemini"]["window_open"])
+            window.__exit__.assert_called_once()
+
+    def test_disconnected_start_has_no_record_or_fallback_worker(self):
+        with patch.object(server, "_visible_session", side_effect=AssertionError("unpaired")):
+            result = self.call("/api/start", {"topic":"未连接不要发送"})
+            self.assertFalse(result["ok"])
+            self.assertIn("扩展", result["error"])
+            self.assertFalse(self.call("/api/state")["job"]["running"])
+            self.assertEqual(runs.load_all(), [])
 
     def make_history(self, status="failed", rid="20261213-000001-000001"):
         r = {"id":rid, "topic":"同题", "mode":"browser", "started":"2026-12-13 00:00:01",
@@ -340,7 +402,7 @@ class BrowserServerTests(BrowserCase):
             window = session.return_value.__enter__.return_value
             window.gemini.return_value = {"site": {"status": "ready", "message": "测试"}}
             self.assertEqual(self.call("/api/gemini/check", {})["site"]["status"], "ready")
-            self.assertIsNone(server._browser_window)
+            self.assertIs(server._browser_window, window)
             self.assertEqual(self.call("/api/state")["browser"]["sites"], {})
             window.gemini.return_value = {"text": "题目｜假如影子要请假，路灯可以帮忙打卡吗？"}
             body = {"web_search": False, "use_memory": False}
@@ -351,7 +413,7 @@ class BrowserServerTests(BrowserCase):
             self.assertFalse(start.called)
             self.assertEqual(runs.load_all(), [])
             self.call("/api/gemini/close", {})
-            self.assertFalse(self.call("/api/state")["gemini"]["window_open"])
+            self.assertTrue(self.call("/api/state")["gemini"]["window_open"])
 
     def test_editable_topic_shares_rules_without_changing_rounds_or_default_memory(self):
         with patch.object(server, "start_job", return_value={"ok":True}) as start:
@@ -373,15 +435,25 @@ class BrowserServerTests(BrowserCase):
                 self.assertIs(start.call_args.kwargs['review'],on)
                 start.reset_mock()
 
-    def test_login_never_automates_google_signin(self):
+    def test_before_pairing_login_opens_just_the_requested_site(self):
         with patch.object(pc_browser, "open_login") as login, patch.object(pc_browser, "BrowserSession") as session:
-            login.return_value.poll.return_value = None
-            self.assertTrue(self.call("/api/gemini/login", {})["ok"])
-            login.assert_called_once_with("gemini")
-            self.call("/api/gemini/check", {}, expected=400)
-            self.call("/api/gemini/login", {}, expected=409)
+            self.call("/api/browser/login", {"site":"other"}, expected=400)
+            self.call("/api/browser/login", {"site":"chatgpt"})
+            self.call("/api/gemini/login", {})
+            self.assertEqual([call.args[0] for call in login.call_args_list],["chatgpt","gemini"])
             self.call("/api/gemini/ask", {"text":"任意内容"}, expected=404)
             session.assert_not_called()
+            self.assertFalse(self.call("/api/state")["browser"]["window_open"])
+
+    def test_untrusted_pairing_addresses_never_reach_chrome(self):
+        for url in ("https://example.org/", "http://127.0.0.1:1234/bffd-connect#short",
+                    "http://127.0.0.1:1234/other#" + "a"*64, "http://localhost:1234/bffd-connect#" + "a"*64):
+            with self.subTest(url=url), patch.object(pc_browser,"_launch",side_effect=AssertionError):
+                window = pc_browser.BrowserSession()
+                window.reader = io.StringIO(json.dumps({"connect":url})+"\n")
+                window.writer = io.StringIO()
+                with self.assertRaises(pc_browser.BrowserError):
+                    window.connect()
 
     def test_blind_game_is_explicit_and_overrides_private_settings(self):
         with patch.object(server, "start_job", return_value={"ok":True}) as start:
@@ -419,7 +491,7 @@ class BrowserServerTests(BrowserCase):
                     self.assertEqual(saved["review"]["status"],"failed" if fail else "done")
                 else:
                     self.assertNotIn("review",saved)
-                server._close_cat()
+                server._close_window()
 
     def test_bad_history_and_stale_mode_blocked(self):
         with patch.object(server, "start_job") as start:
@@ -492,10 +564,10 @@ class BrowserServerTests(BrowserCase):
         config.save({"browser_headless": True})
         proc = Mock()
         proc.poll.return_value = None
-        with patch.object(pc_browser, "setup_problem", return_value=""), \
+        with patch.object(server, "_browser_window", MagicMock()), patch.object(pc_browser, "setup_problem", return_value=""), \
                 patch.object(server.subprocess, "Popen", return_value=proc), patch.object(server, "_reader"):
             self.assertTrue(server.start_job(["duel.py", "测试", "browser"], "测试", mode="browser")["ok"])
             self.assertEqual(server._job["original_ime"], "")
-            self.call("/api/config", {"browser_headless": not config.get("browser_headless")}, expected=409)
+            self.call("/api/config", {"mode":"adb"}, expected=409)
             self.assertTrue(server.stop_job()["ok"])
             proc.terminate.assert_called_once()

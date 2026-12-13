@@ -8,7 +8,7 @@ const guestPrompt = '【本轮主题】周末去哪？\n\n【本次对话约定�
 
 async function existingPair(t, {different=false, extra=false} = {}) {
   const local = await contextFor(t);
-  const execute = workspace(local, false);
+  const execute = workspace(local);
   const links = {deepseek:'https://chat.deepseek.com/a/chat/s/old',chatgpt:'https://chatgpt.com/c/old'};
   const pages = {};
   for (const [site,url] of Object.entries(links)) {

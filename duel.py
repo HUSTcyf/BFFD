@@ -1540,7 +1540,7 @@ def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
         if len(plan["turns"]) > limit:
             raise ValueError("总轮数上限低于本地进度")
         print("  [恢复] 正在核对两个官网的原会话，不新建对话。")
-        with BrowserSession(headless=False) as driver:
+        with BrowserSession() as driver:
             extra = driver.restore(plan)
             if extra and (not extra.strip() or contains_notes(extra)):
                 raise ValueError("无法分离官网回复中的非公开内容")

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertSent, open } from './fixtures.mjs';
-import { bindComposer } from '../composer.mjs';
+import { bindComposer } from '../extension/composer.mjs';
 import { providers } from '../driver.mjs';
 import { threadKey } from '../resume.mjs';
 

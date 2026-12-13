@@ -16,7 +16,7 @@ python -m unittest discover
 
 ### 控制台、浏览器驱动和进程联调
 
-先安装 Google Chrome 与 Node.js 20+。Windows PowerShell 示例使用 `npm.cmd`，其他终端可用 `npm`。
+开发测试需要 Node.js 20+、Chrome 和开发依赖。日常使用扩展无需安装 Playwright。下面是 Windows PowerShell 命令。其他终端可用 `npm`。
 
 ```powershell
 npm.cmd ci --prefix browser
@@ -26,11 +26,19 @@ python -m unittest discover
 Remove-Item Env:BFFD_CHROME_TESTS
 ```
 
-在支持环境变量前缀的终端，最后三行可换成 `BFFD_CHROME_TESTS=1 python -m unittest discover`。Chrome 位于自定义目录时用 `BFFD_CHROME` 指定可执行文件的完整路径。
+Chrome 位于自定义目录时用 `BFFD_CHROME` 指定程序的完整路径。普通回归默认跳过通过命令行加载扩展的用例。要验证真实扩展，另备支持加载未打包扩展的 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)。将示例路径改为测试浏览器路径。
 
-- [Node 测试](../browser/test/) 在隔离的 Chrome 上下文里运行。页面请求由 [offline.mjs](../browser/test/offline.mjs) 和各测试自己的路由处理。界面使用仓库内的 HTML、JS、CSS 与图片。
-- [Python 进程联调](../tests/test_offline_chrome.py) 实际启动 Python、Node 和 Chrome，用临时目录替代配置、记忆、历史与登录资料。测试包括可见窗口的打开、复用和关闭，可能短暂出现测试窗口。
-- 两组测试会检查本地代码在模拟页面上的行为。它们不能证明当前账号已登录、生产网页结构未变，或服务提供方会接受请求。
+```powershell
+$env:BFFD_EXTENSION_CHROME = 'D:\tools\chrome-win64\chrome.exe'
+$env:BFFD_EXTENSION_IDLE = '1'
+npm.cmd test --prefix browser
+Remove-Item Env:BFFD_EXTENSION_CHROME, Env:BFFD_EXTENSION_IDLE
+```
+
+- [浏览器测试](../browser/test/) 用隔离的 Chrome 上下文和[模拟页面](../browser/test/offline.mjs)。前端直接读取仓库里的 HTML、JS、CSS 与图片。
+- [真实扩展联调](../browser/test/extension.test.mjs) 用临时资料启动测试浏览器，加载项目中的扩展和正式 Node 连接程序。本机配对请求使用实际回环端口，三站页面由测试替代。设置 `BFFD_EXTENSION_IDLE=1` 时，配对后额外等待 36 秒，再检查原页面是否仍可用。
+- [Python 进程联调](../tests/test_offline_chrome.py) 使用[测试驱动](../browser/test/worker.mjs) 启动断网 Chrome。用临时目录替代配置、记忆、历史与登录资料。测试浏览器以无窗口模式运行，启动参数由测试驱动负责。
+- 这些用例不访问官网，无法据此判断真实账号、验证状态或线上网页结构。空闲稳定性另用普通 Chrome 复核。
 
 ### 改动后优先跑哪些测试
 
@@ -40,9 +48,10 @@ Remove-Item Env:BFFD_CHROME_TESTS
 | 收尾标记、记忆、手机复制和长文定位 | [test_convergence.py](../tests/test_convergence.py)、[test_regressions.py](../tests/test_regressions.py) |
 | 原会话同步、补回末轮、只在下一方续聊 | [test_resume.py](../tests/test_resume.py)、[resume.test.mjs](../browser/test/resume.test.mjs) |
 | 双站消息识别、临时地址、长文、按钮与重复提交 | [chat.test.mjs](../browser/test/chat.test.mjs) |
-| 检查只读、开局清空、验证页、Gemini 网页 | [connection.test.mjs](../browser/test/connection.test.mjs) |
+| 检查只读、开局清空、验证页、Gemini 完成信号与超时诊断 | [connection.test.mjs](../browser/test/connection.test.mjs) |
+| 配对授权、断线、重复首页、长文转发与三站复用 | [channel.test.mjs](../browser/test/channel.test.mjs)、[extension.test.mjs](../browser/test/extension.test.mjs) |
 | 选题、隐私过滤、独立交卷和点评 | [test_gemini.py](../tests/test_gemini.py)、[test_game.py](../tests/test_game.py) |
-| 两种草稿、过期响应、重置、历史操作和自适应 | [ui.test.mjs](../browser/test/ui.test.mjs) |
+| 两种草稿、断线重连、手动登录、测速、重置、历史操作和自适应 | [ui.test.mjs](../browser/test/ui.test.mjs) |
 | 真实子进程、管道、工作窗口和临时资料目录 | [test_offline_chrome.py](../tests/test_offline_chrome.py) |
 
 控制台布局用例包括 1920 × 1080、1366 × 768、1024 × 600、844 × 390、390 × 844 和 320 × 568。修改 CSS 后，检查题框、开始按钮、候选列表与关闭入口都能触达。
@@ -53,7 +62,11 @@ Remove-Item Env:BFFD_CHROME_TESTS
 
 | 场景 | 操作和通过标准 |
 |---|---|
-| 连接 | 在专用 Chrome 登录双站，连续检查两次。保留原标签，未添加提问。输入测试草稿后检查，文字应保留 |
+| 安装和登录 | 打开安装指引，在该普通 Chrome 窗口加载扩展并连接，分别登录三站。原标签应保留。点击检查时才测速，测速失败不覆盖官网结果 |
+| 只读检查 | 在官网留一份可丢弃的草稿。检查双站和 Gemini，确认草稿仍在，未出现新消息。遇到验证页，应提示在原页手动处理 |
+| 空闲和断开 | 不向官网发指令至少 2 分钟，期间观察连接状态。再次检查应继续使用同一个窗口、原有标签和连接进程。点断开后官网标签仍在，重连不会发送消息 |
+| 多个首页 | 双站检查通过后在同一窗口再开一个 ChatGPT 首页。尝试开局时应提示多个候选，所有草稿保持不变 |
+| 等待设置 | 用缺少 `gemini_timeout` 的旧配置启动，Gemini 应显示 300 秒。改为 450 秒后刷新，双站原设置不变。仅对隔离模拟页测试超时和不重发 |
 | 新局 | 在双方新页使用可丢弃的草稿。点击开始，只有本次题目和约定进入首发。旧对话或原有历史不被改写 |
 | 轮次与收尾 | 分别选择两位发起方。关自动收尾验证固定轮数，再打开并观察连续两票。第二票后没有下一次转发或追加总结 |
 | 全文核对 | 使用多段长文，比较官网最终正文、本地发言人与对端收到的公开部分。思考区、控制标记、总结不进入公开气泡 |
@@ -80,6 +93,10 @@ python test_scroll_deepseek.py --current
 
 | 时间与范围 | 观察结果 |
 |---|---|
+| 2026-12-14 · 2.1 本地回归 | Windows 下 Python 146 项（含 10 项 Chrome 进程联调）、Node 100 项全部通过。扩展 1.0.2 在隔离的 Chrome 中验证空闲保持、重复首页保护、同地址刷新中止、长文转发、原会话恢复与出题。另验证 Gemini 操作栏识别、超时诊断和设置保存失败后停止提交 |
+| 2026-12-14 · 慢点评模拟 | 使用临时记录和真实扩展，双站等待设为 90 秒，旧配置缺少 `gemini_timeout`。模拟 Gemini 在 185 秒后完成，约 186.5 秒时成功保存。再次处理同一记录没有重复请求，原对话未改动，未向官网发送消息 |
+| 2026-12-14 · 普通 Chrome 只读复查 | 扩展 1.0.1 在同一窗口连接三站。连续观察 134 秒，连接和进程保持不变。随后双站检查约 0.40 秒，Gemini 约 0.39 秒。ChatGPT 识别出待发文字，另两站就绪。6 条本地历史版本未变，未向官网发送消息 |
+| 2026-12-14 · 本地回归 | Windows 下 Python 143 项、Node 95 项全部通过，含临时浏览器中的真实扩展测试。在模拟页面验证长文转发、原会话恢复、检查保留草稿、开局清空草稿、同地址刷新后停止发送和 Gemini 出题 |
 | 2026-12-13 · 2.0 本地回归 | Windows 上完整 Python 测试 139 项，含 10 项断网 Chrome 进程联调。Node 测试 88 项。均通过。此次代码复审没有向官网发消息或操作手机 |
 | 2026-12-13 · 隔离控制台联调 | 使用本机 Chrome 串联前端、HTTP、Python 和 Node，官网由断网测试页面代替。两局验证手动出题、记忆更新、只读检查、开局清空、Gemini 选题和单次点评、窗口重置与单条删除 |
 | 2026-12-13 · 既往双站官网 | DeepSeek 发起，第 3、4 轮连续建议结束，第 4 轮后停止。该次开局前手动处理了 ChatGPT 恢复的旧草稿。之后加入的自动清空使用断网 Chrome 验证 |

@@ -1,7 +1,7 @@
 // Offline-only harness. Network disabled before any provider page is created.
 // Neither the test worker nor this file is loaded by the production worker.
 import { pathToFileURL } from 'node:url';
-import { startWorker } from '../worker.mjs';
+import { startWorker } from './worker.mjs';
 
 export const catHome = 'https://gemini.google.com/app';
 export const fakeGemini = '<!doctype html><meta charset="UTF-8"><button aria-label="Google 账号"></button>' +
@@ -142,4 +142,4 @@ export async function offline(context) {
   });
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) await startWorker(offline);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await startWorker(offline);

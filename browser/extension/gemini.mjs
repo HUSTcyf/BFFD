@@ -1,5 +1,5 @@
 // Scoped to a fresh Gemini app document. Never interact with the Google sign-in UI.
-export function bindGemini({home}) {
+export function bindGemini({home, binding}) {
   const clean = value => (value || '').replace(/\s+/g, ' ').trim();
   const hidden = '[hidden],[inert],[aria-hidden="true"]';
   const visible = node => node.isConnected && !node.closest(hidden) && node.getClientRects().length &&
@@ -45,13 +45,30 @@ export function bindGemini({home}) {
     return '';
   }
 
+  const waiting = reason => ({status:'waiting', reason});
+  const excluded = 'model-thoughts,thinking-block,details,source-footnote,' + hidden;
+
+  function hasReplyActions(reply) {
+    // A code sample or an expandable thought can have its own copy button.
+    const controls = Array.from(reply.querySelectorAll('button,[role="button"]'))
+      .filter(el => !el.closest(excluded + ',code-block,pre,code,.markdown'));
+    if (controls.some(el => el.matches('[data-test-id="copy-response-button"],.copy-button') ||
+        (el.closest('message-actions') && (el.dataset.testId === 'copy-button' || /复制|copy/i.test(label(el))))))
+      return true;
+    // Some layouts expose only labelled buttons. Require the response's feedback and retry actions too.
+    const labels = controls.map(label);
+    return labels.some(s => /^(复制|复制回答|复制回复|copy|copy response)$/i.test(s)) &&
+      labels.some(s => /^(答得好|答得不好|good response|bad response)$/i.test(s)) &&
+      labels.some(s => /^(重做|重新生成|redo|regenerate|retry)$/i.test(s));
+  }
+
   function read() {
     if (!sent) return {status:'changed'};
     const users = find('user-query'), replies = find('model-response');
     if (users.length > 1 || replies.length > 1) return {status:'changed'};
-    if (!users.length) return {status:'waiting'};
+    if (!users.length) return waiting('prompt');
     const echo = users[0].querySelector('.query-text,user-query-content .user-query-text');
-    if (!echo || !clean(echo.textContent)) return {status:'waiting'};
+    if (!echo || !clean(echo.textContent)) return waiting('prompt');
     // Gemini prepends a visually hidden "You said …" excerpt to the actual
     // query. Drop only that heading, never accept a partial prompt match.
     const query = echo.cloneNode(true);
@@ -60,30 +77,37 @@ export function bindGemini({home}) {
     query.querySelectorAll('p,div').forEach(el => el.append('\n'));
     if (clean(query.textContent) !== clean(pending)) return {status:'changed'};
     const reply = replies[0];
-    if (!reply) return {status:'waiting'};
+    if (!reply) return waiting('response');
     if (find('[role=alert],.response-error,.error-message', reply).length) return {status:'error'};
-    if (!reply.querySelector('message-actions [data-test-id="copy-button"],message-actions button[aria-label*="复制"],' +
-        'message-actions button[aria-label*="Copy"],button[data-test-id="copy-response-button"],' +
-        'button.copy-button:not(code-block button)')) return {status:'waiting'};
-    const bodies = find('message-content .markdown, structured-content-container .markdown, .model-response-text .markdown', reply)
-      .filter(el => !el.closest('model-thoughts,thinking-block,details,source-footnote') &&
-        !el.parentElement.closest('.markdown'));
-    if (!bodies.length) return {status:'waiting'};
+    if (!hasReplyActions(reply)) return waiting('actions');
+    let bodies = find('message-content .markdown, structured-content-container .markdown, .model-response-text .markdown', reply)
+      .filter(el => !el.closest(excluded) && !el.parentElement.closest('.markdown'));
+    if (!bodies.length) {
+      const content = one(find('[id^="model-response-message-content"]', reply).filter(el => !el.closest(excluded)));
+      if (!content) return waiting('body');
+      bodies = [content];
+    }
     const links = Array.from(reply.querySelectorAll('a[href^="https://"]'))
       .filter(el => !el.closest('model-thoughts,details')).slice(0,20)
       .map(a => a.origin + a.pathname).filter(url => url.length < 256);
     const text = bodies.map(el => {
       const copy = el.cloneNode(true);
-      copy.querySelectorAll('button,script,style,svg,source-footnote,citation-chip,source-inline-chip,' + hidden)
+      copy.querySelectorAll('button,[role="button"],script,style,svg,message-actions,citation-chip,source-inline-chip,' + excluded)
         .forEach(node => node.remove());
       copy.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
       copy.querySelectorAll('p,li,div,pre').forEach(node => node.append('\n'));
       return copy.textContent.trim();
     }).join('\n').trim();
-    return text ? {status:'answer', text, links, count:2} : {status:'waiting'};
+    return text ? {status:'answer', text, links, count:2} : waiting('body');
   }
 
-  return request => {
+  const perform = request => {
+    // Gemini 可能将 /app 转到首页。只在没有编辑器和对话的官网落地页识别地区提示。
+    if (request.op === 'probe' && !sent && location.origin === home &&
+        /^\/(?:(?:u\/\d+\/)?app\/?)?$/.test(location.pathname) &&
+        !find(rows + ',[contenteditable="true"],textarea').length &&
+        /Gemini\s*(?:目前不支持[你您]所在的地区|(?:is not|isn['’]t) (?:currently |yet )?(?:supported|available) in your (?:country|region|location))/i.test(document.body?.innerText || ''))
+      return {status:'region'};
     const status = guard();
     if (status) return {status};
     if (request.op === 'read') return read();
@@ -125,4 +149,8 @@ export function bindGemini({home}) {
     send.click();
     return {status:'sent'};
   };
+  if (!binding) return perform;
+  if (location.origin !== home) return false;
+  globalThis.__bffd = {binding, perform};
+  return true;
 }
