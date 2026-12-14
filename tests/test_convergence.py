@@ -80,6 +80,46 @@ class ConvergenceTest(unittest.TestCase):
         raw = "举例\n" + D
         self.assertEqual(c.assess("deepseek", raw), Decision(raw))
 
+    def test_prompts_seek_concrete_additions_and_mutual_understanding_without_a_round_floor(self):
+        for limit in (3,5,9,28):
+            with self.subTest(limit=limit):
+                c = Convergence(token="1234")
+                opening = c.instructions("deepseek",first=True,last=False)
+                reply = c.assess("deepseek", "初步判断。")
+                other = c.next_prompt("chatgpt","题目",reply,2,limit)
+                resumed = c.next_prompt("deepseek","题目",Decision("需要核实。"),3,limit,resuming=True)
+                for prompt in (opening,other,resumed):
+                    self.assertIn("共识",prompt)
+                    self.assertIn("实质回应",prompt)
+                    self.assertIn("反例",prompt)
+                    self.assertNotIn("只待确认",prompt)
+                    self.assertNotRegex(prompt, r"(?:至少|最早|前|第)\s*[0-9一二三四五六七八九十]+\s*轮")
+                self.assertIn("【恢复对话】",resumed)
+                self.assertTrue(other.endswith("【对方发言】\n初步判断。"))
+                self.assertNotIn(D,other)
+
+    def test_review_of_peer_proposal_is_independent_even_on_first_reply(self):
+        c = Convergence(token="1234")
+        proposal = c.assess("deepseek","结论：周六见。\n"+D)
+        for round_no in (2,6,11):
+            prompt = c.next_prompt("chatgpt","周末",proposal,round_no,12)
+            self.assertIn("独立复核",prompt)
+            self.assertIn("共识",prompt)
+            self.assertIn("不要附和",prompt)
+            self.assertIn(G,prompt)
+            self.assertNotIn(D,prompt)
+        self.assertFalse(c.assess("chatgpt","周六闭馆，考虑周日？").converged)
+        self.assertFalse(c.pending)
+
+    def test_last_chance_asks_for_open_questions_without_forcing_agreement(self):
+        for limit in (1,2,7,40):
+            c = Convergence(token="1234")
+            rules = (c.instructions("deepseek",first=True,last=True) if limit == 1 else
+                     c.next_prompt("chatgpt","主题",Decision("仍有分歧。"),limit,limit))
+            self.assertIn("最后一次发言", rules)
+            self.assertIn("保留分歧", rules)
+            self.assertNotIn("轮末记忆",rules)
+
     def test_hidden_marker_above_visible_notes_still_reads_locally(self):
         c = Convergence(use_memory=True, token="1234")
         self.assertTrue(c.needs_local_read(NOTES, remaining=5))

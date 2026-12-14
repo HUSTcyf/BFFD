@@ -1,6 +1,7 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { bindComposer } from './extension/composer.mjs';
 import { bindGemini } from './extension/gemini.mjs';
+import { installUploads } from './extension/uploads.mjs';
 
 export const providers = {
   deepseek: { title: 'DeepSeek', home: 'https://chat.deepseek.com', prefix: '/a/chat/s/' },
@@ -21,8 +22,22 @@ const messages = {
   dialog: '页面上有弹窗，请先手动处理',
   appChoice: '请在 Gemini 窗口手动处理是否关联应用的提示，处理后请核对本次回复',
   draft: '有未发送的文字或附件，请先手动处理',
+  uploadVersion: '当前扩展不支持附件，请在 chrome://extensions 重新加载 BFFD 后再连接',
+  uploadAmbiguous: '有多个可用的附件入口，无法确定使用哪一个。未填写正文或发送',
+  uploadUnavailable: '当前编辑器的附件入口不可用。未填写正文或发送',
+  uploadUnsupported: '当前附件入口不接受这批文件的类型或数量。未填写正文或发送',
+  uploadExpired: '附件准备已超时。未填写正文或发送',
+  uploadStart: '填写正文后编辑器有变化，或页面未接收附件。未点击发送，请核对草稿',
+  uploadRejected: '官网提示附件上传失败。未点击发送，请核对草稿',
+  uploadPreviewMissing: '没有等到完整的附件预览。未点击发送，请核对草稿',
+  uploadPreviewChanged: '附件或预览在核对时发生变化。未点击发送，请核对草稿',
+  uploadPreviewMismatch: '附件预览与本次文件不符。未点击发送，请核对草稿',
+  uploadButton: '附件已就绪，但未确认唯一可用的发送按钮。未点击发送，请核对草稿',
+  uploadFailed: '附件未被接受、预览不符或上传失败。未点击发送，请在官网核对草稿',
+  uploading: '等待附件上传超时。未点击发送，请在官网核对草稿',
   busy: '网页仍在生成，请稍后再试',
   changed: '页面、会话或内容已变化，已停止操作',
+  extraMessages: '原会话的新增消息超过本轮的一问一答，已停止读回，请核对官网',
   occupied: '页面仍有旧消息，请回到空白新会话',
   pendingThread: '等待 ChatGPT 建立正式会话超时，请在官网核对已提交的消息',
   waiting: '无法确认唯一可用的发送按钮，请检查编辑框',
@@ -33,6 +48,7 @@ const messages = {
   noActions: '未识别到最后一条回复的操作栏，请确认生成已结束且复制按钮已出现',
   error: '官网回复出错，请检查会话',
   timeout: '未在时限内确认完整回复，请在官网核对',
+  focus: '无法激活本轮的原标签，标签可能已关闭、刷新或移到其他窗口，请核对官网',
   closed: '页面已关闭或刷新，请检查连接',
 };
 
@@ -43,9 +59,10 @@ const loginOrigins = {
 };
 
 // Keep the last observed stage, never a partial answer or a raw page error.
-const geminiWait = {
+const replyWait = {
   busy: '页面仍显示正在生成',
   prompt: '未识别到本次提问的完整回显',
+  alignment: '本次提问回显或回复顺序仍未匹配',
   response: '未识别到本次回复',
   actions: '未识别到回复完成操作栏',
   body: '未识别到回复正文',
@@ -55,14 +72,41 @@ const geminiWait = {
 const draftNames = {text: '文字', file: '附件', both: '文字和附件'};
 
 function report(status, kind) {
-  if (status === 'timeout' && Object.hasOwn(geminiWait, kind))
-    return {status, message: '已到等待时限，' + geminiWait[kind] + '，请在原标签核对'};
+  if (status === 'timeout' && Object.hasOwn(replyWait, kind))
+    return {status, message: '已到等待时限，' + replyWait[kind] + '，请在原标签核对'};
   if (status === 'draft' && Object.hasOwn(draftNames, kind))
     return {status, message: '输入框有未发送的' + draftNames[kind]};
   return {status, message: messages[status] || messages.changed};
 }
 
 export class WebError extends Error {}
+
+// Send only our fixed error messages. A lost click acknowledgement must never
+// be downgraded to a safe-to-resume upload failure.
+export function failureReport(err,fallback) {
+  if (!(err instanceof WebError)) return {ok:false,error:fallback};
+  return {ok:false,error:err.message,...(err.uploadBlocked===true && {uploadBlocked:true})};
+}
+
+// Five user files (12 MiB total) and at most one locally rendered image.
+export function checkFiles(files, maxFiles = 6, maxMiB = 13) {
+  const invalid = () => { throw new WebError('附件格式不正确或超过大小限制'); };
+  if (!Array.isArray(files) || files.length > maxFiles) invalid();
+  let left = maxMiB * 1024 * 1024;
+  const names = new Set();
+  for (const file of files) {
+    if (!file || Object.keys(file).sort().join(',') !== 'data,name,type') invalid();
+    const {name,type,data} = file;
+    if (typeof name !== 'string' || !name.trim() || name!==name.trim() || /^\.\.?$/.test(name) ||
+        /[\\/:*\x00-\x1f\x7f]/.test(name) || Buffer.byteLength(name)>255 || names.has(name) ||
+        typeof type !== 'string' || !/^[\w.+-]{1,64}\/[\w.+-]{1,128}$/.test(type) ||
+        typeof data !== 'string' || !data.length || data.length>Math.ceil(left/3)*4) invalid();
+    names.add(name);
+    const raw = Buffer.from(data,'base64');
+    left -= raw.length;
+    if (left<0 || raw.toString('base64')!==data) invalid();
+  }
+}
 
 function target(site, link) {
   if (site === 'gemini') {
@@ -80,12 +124,13 @@ function target(site, link) {
 // Keep the same tab from manual login through preflight and the first submission.
 // A later task must never submit a new topic to an already used conversation.
 export class ChatTab {
-  constructor(page, site, {existing = false} = {}) {
+  constructor(page, site, {existing = false, uploadTimeoutMs = 60000} = {}) {
     this.page = page;
     this.site = site;
     this.provider = site === 'gemini' ? host : providers[site];
     this.phase = 'opening';
     this.requested = null;
+    this.uploadTimeoutMs = uploadTimeoutMs;
     if (existing || page.document) return; // 恢复只绑定已有文档，不创建页面或重复安装导航监听。
     // Observe document changes even while the user is signing in or after
     // a timeout. Retain no response objects, URLs, login parameters or cookies.
@@ -130,15 +175,39 @@ export class ChatTab {
     }
   }
 
-  async attachHistory() {
+  async attachExisting({blank = false, draft} = {}) {
     const {home,prefix} = this.provider;
     const url = new URL(this.page.url());
     if (url.origin !== home || url.username || url.password) this.fail('changed');
-    const path = target(this.site, home + url.pathname.replace(/\/$/,''));
+    const path = blank ? '/' : target(this.site, home + url.pathname.replace(/\/$/,''));
+    if (!this.page.document) await this.page.evaluate(installUploads);
     this.adapter = await this.page.evaluateHandle(bindComposer, {site:this.site, home,prefix,path});
-    const probe = await this.evaluate({op:'probe',history:true});
+    let probe = await this.evaluate({op:'probe',history:!blank});
+    if (!blank && draft && probe.status==='draft' && probe.kind==='both') {
+      const result=await this.evaluate({op:'verifyPngDraft',history:true,text:draft.text,
+        count:draft.count,attachments:[draft.file],until:Date.now()+12000});
+      if (result.status!=='filled') this.fail(result.status,result.kind);
+      // A read-only sync cannot change the draft or arm the submit action.
+      // Wait for decoding and the same stability check as a fresh upload.
+      const end=Date.now()+this.uploadTimeoutMs;
+      do {
+        probe=await this.evaluate({op:'probe',history:true});
+        if (!['uploading','waitingPreview'].includes(probe.status)) break;
+        if (Date.now()>=end) this.fail(probe.status==='uploading'?'uploading':'uploadPreviewMissing');
+        await wait(220);
+      } while (true);
+      if (probe.count!==draft.count && probe.status==='ready') this.fail('changed');
+      this.stagedDraft=draft;
+    }
     if (probe.status !== 'ready') this.fail(probe.status, probe.kind);
     this.count = probe.count;
+    if (blank) {
+      if (this.count !== 0) this.fail('occupied');
+      this.phase = 'ready';
+      await wait(350);
+      await this.confirmReady();
+      return;
+    }
     // The answer can mount before its toolbar. Wait only on the same bound
     // document and row count. A draft, page change or other error still aborts.
     const deadline = Date.now() + 2000;
@@ -205,6 +274,7 @@ export class ChatTab {
           if (bound !== doc) {
             stable = null;
             await this.adapter?.dispose().catch(() => {});
+            if (!page.document) await page.evaluate(installUploads);
             this.adapter = await page.evaluateHandle(gemini ? bindGemini : bindComposer,
               {site: this.site, home, prefix, path});
             bound = doc;
@@ -258,8 +328,11 @@ export class ChatTab {
   }
 
   fail(status, kind) {
+    const error = new WebError(this.provider.title + ' · ' + report(status, kind).message + '。不会自动重发。');
+    if (this.phase==='editing' && Object.hasOwn(messages,status) && status.startsWith('upload'))
+      error.uploadBlocked=true;
     this.phase = 'failed';
-    throw new WebError(this.provider.title + ' · ' + report(status, kind).message + '。不会自动重发。');
+    throw error;
   }
 
   async prepareNewChat() {
@@ -293,29 +366,87 @@ export class ChatTab {
     if (count !== this.count) this.fail('changed');
   }
 
-  async send(text) {
+  async activateTurn() {
+    // Once before filling and once on entry to read. Polling never steals focus.
+    try {
+      await this.page.bringToFront();
+    } catch {
+      this.fail('focus');
+    }
+  }
+
+  async send(text, attachments = []) {
     if (this.phase !== 'ready' || !text?.trim()) this.fail('changed');
+    checkFiles(attachments);
+    await this.activateTurn();
+    const files = attachments.length > 0;
+    if (files) {
+      const probe = await this.evaluate({op:'probe',forUpload:true});
+      if (probe.status !== 'ready') this.fail(probe.status,probe.kind);
+      if (!probe.uploads) this.fail('uploadVersion');
+      if (probe.count !== this.count) this.fail('changed');
+    }
     this.phase = 'editing';
-    const filled = await this.evaluate({op: 'fill', text, count: this.count});
+    let filled;
+    if (this.stagedDraft) {
+      const {file,reply}=this.stagedDraft;
+      const same=attachments.length===1 && ['type','name','data'].every(k=>file[k]===attachments[0][k]);
+      if (!same || !text.startsWith('【恢复对话】') || !text.endsWith('【对方发言】\n'+reply))
+        this.fail('uploadPreviewMismatch');
+      this.stagedDraft=null;
+      filled=await this.evaluate({op:'resumePngDraft',count:this.count,text,until:Date.now()+3000});
+    } else {
+      filled = await this.evaluate({text, count: this.count, ...(files
+        ? {op:'fillFiles',attachments,until:Date.now()+12000} : {op:'fill'})});
+    }
     if (filled.status !== 'filled') this.fail(filled.status, filled.kind);
-    const deadline = Date.now() + 8000;
+    // One budget for late preview mounts, upload progress, decoding and
+    // button readiness. A state change never restarts the clock or the upload.
+    const deadline = Date.now() + (files ? this.uploadTimeoutMs : 8000);
+    let timeout = files ? 'uploading' : 'waiting';
     while (Date.now() < deadline) {
-      await wait(120);
+      await wait(Math.min(files ? 220 : 120,deadline-Date.now()));
+      if (Date.now() >= deadline) break;
       const {status, kind} = await this.evaluate({op: 'canSend'});
-      if (status === 'waiting') continue;
+      if (status === 'waiting' || status === 'uploading' || status === 'waitingPreview') {
+        if (files) timeout = status==='waitingPreview' ? 'uploadPreviewMissing' :
+          status==='waiting' ? 'uploadButton' : 'uploading';
+        continue;
+      }
       if (status !== 'enabled') this.fail(status, kind);
+      if (Date.now() >= deadline) break;
       // Only one click, even if the page reloads or never echoes this request.
       if (this.page.isClosed() || this.phase !== 'editing') this.fail('closed');
+      this.phase = 'submitting';
       const submitted = await this.evaluate({op: 'submit', until: Date.now() + 1500});
       if (submitted.status !== 'sent') this.fail(submitted.status, submitted.kind);
       this.phase = 'submitted';
       return;
     }
-    this.fail('waiting');
+    this.fail(timeout);
+  }
+
+  async readSample() {
+    const sample = await this.evaluate({op:'read'});
+    if (sample.status !== 'changed' || this.site !== 'deepseek') return sample;
+    // In 1.1.6 a nonempty placeholder before the assistant Markdown mounts
+    // looks like a second user message. A partial prompt echo also reports
+    // "changed". Recheck the same bound document and pinned path. Only the
+    // forUpload probe leaves the pre-send message cursor untouched.
+    const probe = await this.evaluate({op:'probe', forUpload:true});
+    if (probe.status === 'busy') return probe;
+    if (probe.status === 'ready') {
+      if (!probe.uploads || !Number.isInteger(probe.count) || probe.count < this.count) return sample;
+      if (probe.count > this.count + 2) return {status:'extraMessages'};
+    } else if (probe.status !== 'missing') return probe;
+    // An editor may be disabled while streaming. No probe can supply an
+    // answer. Only a subsequent read with the exact echo and toolbar can.
+    return {status:'waiting', reason:'alignment'};
   }
 
   async read(seconds, onAppChoice = () => {}) {
     if (this.phase !== 'submitted' || !Number.isFinite(seconds) || seconds <= 0) this.fail('changed');
+    await this.activateTurn();
     const deadline = Date.now() + seconds * 1000;
     let candidate = null;
     let waitingForChoice = false;
@@ -323,8 +454,8 @@ export class ChatTab {
     let lastStage;
     // A short final check is allowed for a complete message first seen within the budget.
     while (Date.now() <= deadline || (candidate && Date.now() < deadline + 1500)) {
-      const {status, text, count, links, reason} = await this.evaluate({op: 'read'});
-      if (this.site === 'gemini') lastStage = status === 'waiting' ? reason : status;
+      const {status, text, count, links, reason} = await this.readSample();
+      lastStage = status === 'waiting' ? reason : status;
       pendingThread = status === 'pendingThread';
       if (waitingForChoice !== (status === 'appChoice')) {
         waitingForChoice = !waitingForChoice;

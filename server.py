@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ import gemini
 import memory
 import pc_browser
 import runs
+import stickers
 
 ROOT = Path(__file__).parent
 WEB_DIR = ROOT / "web"
@@ -49,6 +52,10 @@ def _gemini_state():
 
 
 def gemini_action(action: str, body: dict) -> tuple[dict, int]:
+    if "attachments" in body:
+        if action != "topics" or config.get("mode") != "browser":
+            raise ValueError("只支持在 PC 网页模式给 Gemini 出题附加文件")
+        pc_browser.checked_files(body["attachments"])
     if action == "preview":
         return {"ok": True, "choices": gemini.preview(memory.load_memory())}, 200
     with _job_lock:
@@ -106,6 +113,9 @@ def _review_once(record_id: str, sink: list):
             window = _visible_session()
         sink.append("  [Gemini] 对话已结束，正在生成本局点评")
         review = {"status": "done", "text": gemini.review(window, prompt)}
+        sticker, _ = stickers.prepare(record,"gemini","review",review["text"],forward=False)
+        if sticker:
+            review["sticker"] = sticker
     except (ValueError, pc_browser.BrowserError) as exc:
         review = {"status": "failed", "error": str(exc)}
     except Exception:
@@ -231,7 +241,7 @@ def _reader(proc: subprocess.Popen, sink: list) -> None:
 
 
 def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = False,
-              resume_id: str = "") -> dict:
+              resume_id: str = "", attachments=None, recipients=None) -> dict:
     """起一个后台子进程。已有任务在跑就拒绝。"""
     with _job_lock:
         if _checking:
@@ -240,6 +250,8 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
             return {"ok": False, "error": "请等待当前任务或 Gemini 完成"}
         if resume_id and mode != "browser":
             return {"ok":False, "error":"恢复需要 PC 网页模式"}
+        if attachments and (mode != "browser" or resume_id or argv[0] != "duel.py" or not recipients):
+            return {"ok":False, "error":"附件仅用于新的网页对话"}
         if mode == "browser" and (not _browser_window or not _browser_window.active()):
             return {"ok":False, "error":"请先到设置连接普通 Chrome 扩展，并在同一个窗口中检查官网。"}
 
@@ -254,6 +266,8 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
                 return {"ok": False, "error": issue}
             # 任务期间把唯一的连接临时借给子进程。结束后仍可复用三站标签。
             node = _browser_window.proc
+            if attachments:
+                _browser_window.request("stage", id=record_id, sites=recipients, attachments=attachments)
             pipes = {"stdin": node.stdout, "stdout": node.stdin, "stderr": subprocess.PIPE}
             argv = ["pc_browser.py", "_task", *argv]
         else:
@@ -264,7 +278,8 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
         proc = subprocess.Popen(
             [sys.executable, "-X", "utf8", "-u", *argv],
             cwd=str(ROOT),
-            env={**os.environ, "BFFD_RUN_ID": record_id, "BFFD_UI_BROWSER": "1" if mode == "browser" else "0"},
+            env={**os.environ, "BFFD_RUN_ID": record_id, "BFFD_UI_BROWSER": "1" if mode == "browser" else "0",
+                 "BFFD_UPLOAD_KEY": record_id if attachments else ""},
             **pipes,
             text=True,
             encoding="utf-8",
@@ -272,7 +287,7 @@ def start_job(argv: list[str], label: str, *, mode: str = "adb", review: bool = 
             bufsize=1,
         )
         _job.update(proc=proc, log=log, run_id=label, record_id=record_id, started=time.time(), finished=0.0,
-                    original_ime=original_ime, stopped=False, mode=mode, review=bool(record_id and review and not resume_id))
+                    original_ime=original_ime, stopped=False, mode=mode, review=bool(record_id and review))
         threading.Thread(target=_reader, args=(proc, log), daemon=True).start()
         return {"ok": True, "label": label, "record_id": record_id}
 
@@ -401,7 +416,7 @@ def browser_action(action: str, body: dict) -> dict:
 
 def _selected_history(body: dict) -> tuple[dict, dict]:
     record = runs.get(body.get("id"))
-    plan = runs.resume_plan(record)
+    plan = stickers.resume_plan(record)
     if (type(body.get("messages")) is not int or body["messages"] != len(record["messages"])
             or body.get("ended") != record.get("ended", "")):
         raise ValueError("历史记录有变化，请刷新后核对")
@@ -414,18 +429,27 @@ def sync_history(body: dict) -> tuple[dict, int]:
     with _job_lock:
         if _busy():
             return {"ok":False, "error":"有任务正在执行，稍后再选中这条记录"}, 409
-        if set(body) != {"id", "ended", "messages"}:
-            raise ValueError("同步只接受历史记录标识、结束时间和消息数")
+        if set(body) - {"first_url"} != {"id", "ended", "messages"}:
+            raise ValueError("同步参数无效")
         cfg = config.load()
         if cfg["mode"] != "browser":
             raise ValueError("同步需要 PC 网页模式")
         record, plan = _selected_history(body)
+        if "first_url" in body:
+            site = plan["starter"]
+            if plan["turns"] or plan["threads"]:
+                raise ValueError("只有未绑定的首轮核对可指定原会话链接")
+            # 仅用网址摘要缩小已打开标签的范围，不导航，也不把网址写入历史。
+            link = pc_browser.history_url(site,body["first_url"])
+            plan["threads"] = {site:hashlib.sha256(link.encode()).hexdigest()}
         window = _browser_window
         if not window or not window.active():
-            return {"ok": False, "error": "请先在专用 Chrome 选中两个官网的原会话"}, 409
+            return {"ok": False, "error": "请先连接 Chrome 并打开原会话"}, 409
         _checking = True
     try:
         checked = window.sync(plan)
+        if "first_url" in body and checked.get("threads") != plan["threads"]:
+            raise ValueError("官网标签与指定的原会话链接不符")
         number = runs.sync_verified(record, checked.get("extra"), checked.get("threads"),
                                     suggests_end=checked.get("suggestsEnd") is True)
         return {"ok":True, "recovered":number}, 200
@@ -463,6 +487,7 @@ def _browser_state():
             _close_window()
         return {"checking": _checking, "sites": _browser_sites.copy(), "driver": "extension",
                 "extension_path": str(pc_browser.EXTENSION),
+                "sticker_installed": stickers.installed(),
                 "window_open": _browser_window is not None, "setup": pc_browser.setup_problem()}
 
 
@@ -561,6 +586,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _png(self, data: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _static(self, rel: str) -> None:
         target = (WEB_DIR / rel).resolve()
         # 防目录穿越：解析后的路径必须还在 web/ 里
@@ -581,6 +614,12 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0:
             raise ValueError("请求需要 JSON 对象")
+        if n > 1024 and urlparse(self.path).path == "/api/stickers/render":
+            self.close_connection = True
+            raise ValueError("表情请求过大")
+        if n > 18 * 1024 * 1024:
+            self.close_connection = True
+            raise ValueError("请求过大，附件原始大小合计最多 12 MiB")
         body = json.loads(self.rfile.read(n).decode("utf-8"))
         if not isinstance(body, dict):
             raise ValueError("请求需要 JSON 对象")
@@ -592,6 +631,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/state":
             self._json(full_state())
+        elif match := re.fullmatch(r"/api/runs/([^/]+)/stickers/([^/]+)\.png",path):
+            data = runs.read_sticker(*match.groups())
+            if data:
+                self._png(data)
+            else:
+                self._json({"error":"没有找到表情"},404)
         elif path.startswith("/api/runs/"):
             record = runs.get(path.removeprefix("/api/runs/"))
             if record:
@@ -613,7 +658,20 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            if path == "/api/config":
+            if "attachments" in body and path not in ("/api/start", "/api/gemini/topics"):
+                raise ValueError("该操作不接收附件")
+            if "attachment_scope" in body and path != "/api/start":
+                raise ValueError("该操作不接收开局附件设置")
+            if path == "/api/stickers/render":
+                if set(body) != {"speaker","caption"}:
+                    raise ValueError("表情请求只接收角色和台词")
+                data = stickers.render(**body)
+                if data:
+                    self._png(data)
+                else:
+                    self._json({"ok":False,"error":"本地表情渲染器不可用，请检查 browser 的 npm 依赖"},503)
+
+            elif path == "/api/config":
                 with _job_lock:
                     previous = config.load()
                     switched = body.get("mode",previous["mode"]) != previous["mode"]
@@ -635,6 +693,18 @@ class Handler(BaseHTTPRequestHandler):
 
             elif path == "/api/start":
                 cfg = config.load()
+                files = pc_browser.checked_files(body.pop("attachments", []))
+                with_stickers = body.pop("stickers",False)
+                if type(with_stickers) is not bool or (with_stickers and (cfg["mode"] != "browser" or body.get("game"))):
+                    raise ValueError("斗图仅用于 PC 网页普通对话")
+                scope = body.pop("attachment_scope", "starter")
+                if scope not in ("starter","both"):
+                    raise ValueError("请选择附件接收方")
+                if files:
+                    if cfg["mode"] != "browser" or body.get("game"):
+                        raise ValueError("开局附件仅适用于 PC 网页普通对话")
+                    if body.get("starter", cfg["starter"]) != cfg["starter"]:
+                        raise ValueError("附件接收方已变化，请刷新并重新选择")
                 if body.get("mode", cfg["mode"]) != cfg["mode"]:
                     raise ValueError("运行模式已改变，请刷新后重新开始")
                 if body.get("gemini_review", cfg["gemini_review"]) is not cfg["gemini_review"]:
@@ -661,8 +731,12 @@ class Handler(BaseHTTPRequestHandler):
                     argv.append("guess-model")
                 elif body.get("share_topic") is True:
                     argv.append("share-topic")
+                if with_stickers:
+                    argv.append("stickers")
+                recipients = list(pc_browser.SITES) if scope == "both" else [who]
                 self._json(start_job(argv, f"对话 {rounds} 轮 · {topic[:16]}", mode=cfg["mode"],
-                                     review=cfg["gemini_review"]))
+                                     review=cfg["gemini_review"],
+                                     **({"attachments":files,"recipients":recipients} if files else {})))
 
             elif path == "/api/runs/sync":
                 self._json(*sync_history(body))
@@ -673,20 +747,25 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/resume":
                 cfg = config.load()
                 if (body.get("mode") != "browser" or cfg["mode"] != "browser"):
-                    raise ValueError("恢复需要 PC 网页模式，请在专用 Chrome 中选中两条原会话")
+                    raise ValueError("恢复需要 PC 网页模式，请在已连接的 Chrome 中打开原会话")
+                # 旧版控制台提示恢复时不点评，未传入选择时不能默认为同意。
+                if body.get("gemini_review", False) is not cfg["gemini_review"]:
+                    raise ValueError("Gemini 点评设置已改变，请刷新后核对再继续")
                 if (type(body.get("max_rounds")) is not int or body["max_rounds"] != cfg["max_rounds"]
                         or body.get("auto_converge") is not cfg["auto_converge"]):
                     raise ValueError("轮数或自动收尾设置已改变，请刷新后核对")
                 record, plan = _selected_history(body)
+                if not plan["turns"]:
+                    raise ValueError("请先核对首轮，确认公开回复后再继续对话")
                 if len(plan["turns"]) > cfg["max_rounds"]:
                     raise ValueError("当前轮数上限低于已完成轮次，请先调整设置")
                 if not _browser_window or not _browser_window.active():
-                    self._json({"ok":False,"error":"请先在专用 Chrome 中打开两个官网的原会话"}, 409)
+                    self._json({"ok":False,"error":"请先连接 Chrome 并打开原会话"}, 409)
                     return
                 args = ["duel.py", "--resume", record["id"], "browser", str(cfg["max_rounds"]),
                         "converge" if cfg["auto_converge"] else "no-converge"]
                 self._json(start_job(args, f"恢复对话 · {record['topic'][:16]}", mode="browser",
-                                     resume_id=record["id"]))
+                                     resume_id=record["id"], review=cfg["gemini_review"]))
 
             elif path == "/api/stop":
                 self._json(stop_job())

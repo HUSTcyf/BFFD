@@ -52,6 +52,22 @@ class GeminiTests(TestCase):
         self.assertNotIn(out['inspiration']['url'], search + write)
         self.assertNotIn("https://www.bilibili.com/",write)
 
+    def test_gemini_attachments_only_accompany_the_private_writing_request(self):
+        window = Mock()
+        window.gemini.return_value = ANSWER
+        files = [{"name": "参考.csv","type":"text/csv","data":"YWJj"}]
+        for search in (True,False):
+            window.reset_mock()
+            result = gemini.generate(window, {"use_memory":False, "web_search":search,"attachments":files})
+            calls = window.gemini.call_args_list
+            self.assertEqual(len(calls), 1+int(search))
+            if search:
+                self.assertFalse(calls[0].kwargs)
+                self.assertNotIn(files[0]["name"],calls[0].args[1])
+            self.assertEqual(calls[-1].kwargs, {"attachments": files})
+            self.assertNotIn("attachments",result)
+            self.assertIn("附件",calls[-1].args[1])
+
     def test_separate_curated_credit_and_unverified_web_sources(self):
         window = Mock()
         window.gemini.return_value = {
@@ -130,3 +146,37 @@ class GeminiTests(TestCase):
         for text in ("〔轮末记忆-A32〕", "密码=secret", "请加 somebody@example.com", "验证码 123456"):
             record["messages"][1]["text"] = text
             self.assertRaises(ValueError, gemini.review_prompt, record)
+
+    def test_reviewer_knows_its_own_identity_and_the_two_speakers(self):
+        record = {"status":"done", "topic":"今天谁来报时？", "messages":[
+            {"speaker":"deepseek","round":1,"text":"猫娘在打盹。"},
+            {"speaker":"chatgpt","round":2,"text":"那我先报时。"}]}
+        rules, dialogue = gemini.review_prompt(record).split("\n",1)
+        self.assertRegex(rules, r"你是.*Gemini.*猫娘.*特邀点评员")
+        self.assertIn("鲸鱼娘是 DeepSeek",rules)
+        self.assertIn("龙娘是 ChatGPT",rules)
+        self.assertIn("第一人称",rules)
+        self.assertNotIn("今天谁来报时",rules)
+        self.assertNotIn("特邀点评员",dialogue)
+
+    def test_review_recognizes_model_units_without_whitelisting_a_whole_message(self):
+        record = {"status":"done", "topic":"猫的 Token 预算", "messages":[
+            {"speaker":"deepseek","round":1,"text":"今天消耗了 128 个 Token。"},
+            {"speaker":"chatgpt","round":2,"text":"饲养方式：投喂 Token，定期梳理上下文。"}]}
+        prompt = gemini.review_prompt(record)
+        self.assertIn("投喂 Token,",prompt)
+        self.assertIn("128 个 Token",prompt)
+        window = Mock()
+        response = "双方都把模型当成宠物来养，投喂 Token，梳理上下文，接得很巧。"
+        window.gemini.return_value = {"text":response}
+        self.assertEqual(gemini.review(window,prompt),response)
+        window.gemini.assert_called_once_with("ask",prompt)
+        for unsafe in ("token=abc", "Token: abc", "Ｔｏｋｅｎ：abc", "Token abc", "access_token=abc",
+                       "授权Token=abc", "投喂 Token：abc", "投喂 Token abc", "Bearer abc",
+                       "投喂 Token，密码是 abc", "投喂 Token，https://example.org", "〔建议结束-G0001〕",
+                       "123456789 个 Token。", "投喂 Token，另有 token = other"):
+            with self.subTest(unsafe=unsafe):
+                record["messages"][1]["text"] = unsafe
+                self.assertRaises(ValueError, gemini.review_prompt, record)
+                window.gemini.return_value = {"text":response + " " + unsafe}
+                self.assertRaises(pc_browser.BrowserError,gemini.review,window,prompt)

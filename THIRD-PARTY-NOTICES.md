@@ -10,6 +10,11 @@
 - 执行 `npm ci --prefix browser` 后，许可证、声明和所含第三方组件清单分别位于 `browser/node_modules/playwright-core/` 的 `LICENSE`、`NOTICE` 和 `ThirdPartyNotices.txt`。
 - Google Chrome 由使用者自行安装。仓库不分发 Chrome、网站服务、账号或登录资料。
 
+## 本地表情渲染
+
+- [MemeCrafters/meme-generator-rs](https://github.com/MemeCrafters/meme-generator-rs/tree/v0.2.3) 及 Node 绑定 `@memecrafters/meme-generator` 0.2.3 采用 [MIT 许可](https://github.com/MemeCrafters/meme-generator-rs/blob/v0.2.3/LICENSE)，Copyright (c) 2021 MeetWq。对应的[许可全文](browser/stickers/LICENSE.meme-generator-rs)随项目保留。平台原生依赖及完整性值见 [package-lock.json](browser/package-lock.json)。
+- [三张表情底图](browser/stickers/)由本项目自制，遵循本项目的 [MIT 许可](LICENSE)。渲染只使用本机可用字体，不分发字体文件、上游表情素材包、ComfyUI 或 Z-Image-Turbo 权重。
+
 ## 手机输入法
 
 [ADBKeyboard.apk](ADBKeyboard.apk) 是 [senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard) 的未修改安装包，按 [GNU General Public License v2.0](https://github.com/senzhk/ADBKeyBoard/blob/master/LICENSE) 分发。[源码和构建说明](https://github.com/senzhk/ADBKeyBoard) 由上游提供。

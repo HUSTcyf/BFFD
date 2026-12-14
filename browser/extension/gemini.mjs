@@ -15,6 +15,8 @@ export function bindGemini({home, binding}) {
     '[aria-label*="Google 帐号"],[aria-label*="Google 账号"],[aria-label*="Google 帳戶"]';
   let path = initial;
   let pending, button, editing, sent = false;
+  const uploads = globalThis.__bffdUploads;
+  let upload;
 
   function guard() {
     if (location.origin !== home || location.username || location.password ||
@@ -72,6 +74,7 @@ export function bindGemini({home, binding}) {
     // Gemini prepends a visually hidden "You said …" excerpt to the actual
     // query. Drop only that heading, never accept a partial prompt match.
     const query = echo.cloneNode(true);
+    if (uploads) query.querySelectorAll(uploads.cards).forEach(el=>el.remove());
     query.querySelector(':scope > h5.cdk-visually-hidden.screen-reader-user-query-label')?.remove();
     query.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
     query.querySelectorAll('p,div').forEach(el => el.append('\n'));
@@ -95,6 +98,10 @@ export function bindGemini({home, binding}) {
       copy.querySelectorAll('button,[role="button"],script,style,svg,message-actions,citation-chip,source-inline-chip,' + excluded)
         .forEach(node => node.remove());
       copy.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
+      copy.querySelectorAll('pre,code,blockquote').forEach(node=>{
+        if (/【表情[：:]/.test(node.textContent))
+          node.textContent = '\n> ' + node.textContent.trim().replace(/\n/g,'\n> ') + '\n';
+      });
       copy.querySelectorAll('p,li,div,pre').forEach(node => node.append('\n'));
       return copy.textContent.trim();
     }).join('\n').trim();
@@ -114,28 +121,42 @@ export function bindGemini({home, binding}) {
     if (sent || find(rows).length) return {status:'changed'};
     const editor = one(find('rich-textarea .ql-editor[contenteditable="true"],' +
       'input-area-v2 [contenteditable="true"][role="textbox"]').filter(el => !el.closest('nav,aside,' + rows)));
-    if (!editor || disabled(editor)) return {status:'missing'};
+    if (!editor) return {status:'missing'};
+    const locked = disabled(editor);
+    if (locked && !(request.op==='canSend' && upload && editor===editing)) return {status:'missing'};
     // Google loads its account control separately, sometimes seconds after the editor.
     if (!find(account).length) return {status:request.op === 'probe' ? 'accountPending' : 'login'};
     const area = editor.closest('input-area-v2,input-area,form,.input-area-container');
     if (!area) return {status:'missing'};
-    if (find('file-preview,upload-file-preview,attachment-chip,[data-test-id="file-preview"],' +
-        '[aria-label="Remove file"],[aria-label="移除文件"],.attachment-preview').length ||
-        Array.from(area.querySelectorAll('input[type=file]')).some(n => n.files.length) ||
+    const existing = find(uploads ? uploads.cards+','+uploads.remove :
+      'file-preview,upload-file-preview,attachment-chip,[data-test-id="file-preview"],.attachment-preview');
+    if (existing.some(el=>!upload || !area.contains(el)) ||
+        (!upload && (uploads?.inputs(area) || Array.from(area.querySelectorAll('input[type=file]'))).some(n => n.files.length)) ||
         editor.querySelector('img,video,audio,[contenteditable="false"]')) return {status:'draft'};
     const current = clean(editor.innerText);
-    if (request.op === 'probe') return {status: current ? 'draft' : 'ready', count:0};
-    if (request.op === 'fill') {
+    if (request.op === 'probe') return {status: current ? 'draft' : 'ready', count:0,
+      ...(request.forUpload && {uploads:!!uploads})};
+    if (request.op === 'fill' || request.op === 'fillFiles') {
       if (current || pending || !clean(request.text) || request.count !== 0) return {status:'draft'};
+      if (request.op==='fillFiles') {
+        upload = uploads?.prepare(area,editor,request);
+        if (!upload) return {status:'uploadVersion'};
+        if (upload.error) return {status:upload.error};
+      }
       editor.focus();
       if (document.activeElement !== editor || clean(editor.innerText) || guard()) return {status:'changed'};
       pending = request.text;
       editing = editor;
       // Let the rich-text editor handle a normal plain-text insertion, without clipboard access.
       document.execCommand('insertText', false, pending);
+      if (upload && (guard() || find(rows).length || clean(editor.innerText)!==clean(pending) ||
+          !upload.start())) return {status:'uploadStart'};
       return {status:clean(editor.innerText) === clean(pending) ? 'filled' : 'changed'};
     }
     if (!pending || editor !== editing || current !== clean(pending)) return {status:'changed'};
+    const fileStatus = upload?.check(area,request.op==='submit');
+    if (fileStatus) return {status:fileStatus};
+    if (locked) return {status:'uploading'};
     const send = one(find('button', area).filter(b =>
       /^(发送|发送消息|发送提示词?|提交|send|send message|send prompt|submit)$/i.test(label(b))));
     if (!send || disabled(send) || send.closest('a,[role=link]')) return {status:'waiting'};
@@ -146,6 +167,7 @@ export function bindGemini({home, binding}) {
     if (request.op !== 'submit' || button !== send || !Number.isFinite(request.until) ||
         Date.now() > request.until) return {status:'changed'};
     sent = true;
+    upload = null;
     send.click();
     return {status:'sent'};
   };

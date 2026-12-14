@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from functools import cache
 
 from convergence import Convergence, Decision, contains_notes
+import stickers as sticker_service
 
 
 @cache
@@ -1428,10 +1429,13 @@ def run(
     mode: str = "adb",
     game: str = "",
     share_topic: bool = False,
+    stickers: bool = False,
 ) -> bool:
     from pc_browser import BrowserError, BrowserSession, PreflightError
     if mode not in ("browser", "adb"):
         raise ValueError("运行模式无效")
+    if stickers and (mode != "browser" or game):
+        raise ValueError("斗图仅用于 PC 网页普通对话")
     if game:
         import game as match
         if game != "guess_model":
@@ -1454,6 +1458,8 @@ def run(
     )
     if game:
         rec["game"] = game
+    if stickers:
+        rec["stickers"] = True
     _runs.add_message(rec, "user", topic, 0)
 
     status = "failed"
@@ -1527,6 +1533,23 @@ class PhoneSession:
         return None
 
 
+def _forward_reply(driver, rec, recipient, text, files, **kwargs):
+    """附件提交只试一次。明确没点发送和点击结果未知必须分开保存。"""
+    if not files:
+        return driver.submit(recipient, text, **kwargs)
+    import runs
+    from pc_browser import UploadBlocked
+
+    try:
+        if not driver.submit(recipient, text, attachments=files, **kwargs):
+            return False
+    except UploadBlocked:
+        runs.sticker_blocked(rec)
+        raise
+    runs.sticker_submitted(rec)
+    return True
+
+
 def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
     """用户手动恢复本地记录。在两个官网原会话一致之前不改记录、不产生新消息。"""
     from pc_browser import BrowserError, BrowserSession
@@ -1536,36 +1559,52 @@ def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
     ok = False
     try:
         source = _runs.get(record_id)
-        plan = _runs.resume_plan(source)
+        plan = sticker_service.resume_plan(source)
+        if not plan["turns"]:
+            raise ValueError("请先核对首轮，确认公开回复后再继续对话")
         if len(plan["turns"]) > limit:
             raise ValueError("总轮数上限低于本地进度")
-        print("  [恢复] 正在核对两个官网的原会话，不新建对话。")
+        pending_peer = plan.get("firstOnly", False)
+        if pending_peer:
+            plan["finishOnly"] = limit == 1
+            print("  [恢复] 重新核对发起方的首轮回复，不重发原题。")
+        else:
+            print("  [恢复] 正在核对两个官网的原会话，不新建对话。")
         with BrowserSession() as driver:
             extra = driver.restore(plan)
             if extra and (not extra.strip() or contains_notes(extra)):
                 raise ValueError("无法分离官网回复中的非公开内容")
             rec = _runs.reopen(source, extra, driver.threads, limit, auto, suggests_end=driver.recovered_vote)
             last = rec["messages"][-1]
+            done = auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:])
+            sticker, files = sticker_service.prepare(rec, last["speaker"],last["round"],last["text"],
+                                                     forward=not done and last["round"] < limit)
+            if sticker:
+                last["sticker"] = sticker
             if extra:
                 print(f"  [恢复] 已从官网核对并补回第 {last['round']} 轮，不重复发送。")
-            if auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:]):
+            if done:
                 rec["end_reason"] = "converged"
-                print("  [恢复] 已核对双方的收尾建议，对话已收敛，不再发送。")
+                print("  [恢复] 已核对双方的收尾建议，对话已收敛，不再转发。")
                 ok = True
                 return True
             if last["round"] == limit:
                 rec["end_reason"] = "max_rounds"
                 ok = True
                 return True
-            closing = Convergence(enabled=auto, use_memory=False, share_topic=True)
+            closing = Convergence(enabled=auto, use_memory=False, share_topic=True, stickers=rec.get("stickers",False))
             previous = Decision(last["text"], auto and bool(last.get("suggests_end")))
             if previous.suggests_end:
                 closing.pending = last["speaker"]
             a, b = (CHATGPT, DEEPSEEK) if last["speaker"] == "deepseek" else (DEEPSEEK, CHATGPT)
             start = last["round"] + 1
-            prompt = closing.next_prompt(a.name.lower(), rec["topic"], previous, start, limit, resuming=True)
-            print(f"  [恢复] 从第 {start}/{limit} 轮继续 · {a.name}，不读写记忆，不发起点评。")
-            if not driver.submit(a, prompt):
+            prompt = closing.next_prompt(a.name.lower(), rec["topic"], previous, start, limit,
+                                         resuming=not pending_peer)
+            if pending_peer:
+                # 恢复采用新收尾约定，后手的首条提问不能按先手原来的标记核对。
+                _runs.expect_opening(rec, prompt, strict=True)
+            print(f"  [恢复] 从第 {start}/{limit} 轮继续 · {a.name}，不读写记忆。")
+            if not _forward_reply(driver, rec, a, prompt, files):
                 return False
             ok = _continue_conversation(driver, rec, a, b, closing, prompt, start, timeout)
             return ok
@@ -1593,11 +1632,15 @@ def _run_conversation(driver, rec, topic, starter, other, max_rounds, use_memory
         except ImportError:
             print("  [mem] memory.py 不存在，跳过记忆注入")
 
-    closing = Convergence(enabled=auto_converge, use_memory=use_memory, share_topic=share_topic)
+    closing = Convergence(enabled=auto_converge, use_memory=use_memory, share_topic=share_topic,
+                          stickers=rec.get("stickers",False))
     rules = closing.instructions(starter.name.lower(), first=True, last=max_rounds <= 2)
     if rules:
         seed_text += "\n\n" + rules
 
+    if rec.get("mode") == "browser":
+        import runs as _runs
+        _runs.expect_opening(rec, seed_text)
     if not driver.submit(starter, seed_text, first=True):
         print("种子发送失败，退出")
         return False
@@ -1637,7 +1680,8 @@ def _continue_conversation(driver, rec, a, b, closing, last_injected, first_roun
         # 一旦核对到完整正文，先落盘再转发。对端发送失败时也能从这一轮恢复。
         if isinstance(getattr(driver, "threads", None), dict) and driver.threads:
             rec["threads"] = dict(driver.threads)
-        _runs.add_message(rec, speaker, decision.text, r,
+        sticker, files = sticker_service.prepare(rec,speaker,r,decision.text,forward=not reason)
+        _runs.add_message(rec, speaker, decision.text, r, sticker=sticker,
                           suggests_end=decision.suggests_end, end_reason=reason)
         if reason:
             # 收尾和末轮只在发言端读取，没有对端草稿，也不再切 App。
@@ -1651,7 +1695,7 @@ def _continue_conversation(driver, rec, a, b, closing, last_injected, first_roun
             print(f"  [end] {a.name} 建议收尾，等待 {b.name} 独立判断")
         last_injected = closing.next_prompt(b.name.lower(), topic, decision, r + 1, max_rounds,
                                            resuming=first_round > 1 and r == first_round)
-        if not driver.submit(b, last_injected, draft=editor_tree):
+        if not _forward_reply(driver, rec, b, last_injected, files, draft=editor_tree):
             return False
         a, b = b, a  # 交换角色
 
@@ -1681,7 +1725,7 @@ def main() -> None:
     if len(sys.argv) < 2 and not cfg.get("topic"):
         print(__doc__)
         print("用法: python duel.py <主题> [轮数] [deepseek|chatgpt] [adb|browser] [no-memory] [no-split] [no-converge]")
-        print("可选 share-topic 或 guess-model。省略的设置沿用 config.json，详见 docs/USAGE.md。")
+        print("可选 share-topic、stickers（PC 网页）或 guess-model。省略的设置沿用 config.json，详见 docs/USAGE.md。")
         return
 
     # 命令行参数优先，没传的项退回 config.json。
@@ -1696,11 +1740,14 @@ def main() -> None:
     mode = cfg["mode"]
     game = ""
     share_topic = False
+    stickers = False
     for arg in sys.argv[2:]:
         if arg == "guess-model":
             game = "guess_model"
         elif arg == "share-topic":
             share_topic = True
+        elif arg == "stickers":
+            stickers = True
         elif arg in ("adb", "browser"):
             mode = arg
         elif arg in ("memory", "no-memory"):
@@ -1720,7 +1767,7 @@ def main() -> None:
     if rounds < 1 or who not in ("deepseek", "chatgpt"):
         sys.exit("轮数必须为正整数，发起方必须为 deepseek 或 chatgpt")
     if not run(topic, starter, other, rounds, use_mem, use_split, cfg["wait_timeout"], auto_converge,
-               mode=mode, game=game, share_topic=share_topic):
+               mode=mode, game=game, share_topic=share_topic, stickers=stickers):
         sys.exit(1)
 
 

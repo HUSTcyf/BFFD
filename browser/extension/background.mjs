@@ -1,5 +1,6 @@
 import {bindComposer} from './composer.mjs';
 import {bindGemini} from './gemini.mjs';
+import {installUploads} from './uploads.mjs';
 
 // The local process can request fixed operations, never arbitrary script or a URL outside these sites.
 const sites = {
@@ -8,7 +9,8 @@ const sites = {
   gemini: ['https://gemini.google.com', '/app/'],
 };
 const targets = Object.values(sites).map(([origin])=>origin+'/*');
-const allowed = new Set(['probe','history','matchOpening','fill','canSend','submit','clearHome','read']);
+const allowed = new Set(['probe','history','matchOpening','fill','fillFiles','verifyPngDraft','resumePngDraft',
+  'canSend','submit','clearHome','read']);
 let session;
 
 function address(tab) {
@@ -46,16 +48,11 @@ async function operate(channel, request) {
   if (tab.windowId !== windowId || tab.incognito) throw Error();
   const [home,prefix] = sites[site];
   if (op === 'document' && (tab.status === 'loading' || tab.pendingUrl)) return {loading:true};
-  if (tab.pendingUrl && op !== 'focus') throw Error();
+  if (tab.pendingUrl && (op !== 'focus' || doc)) throw Error();
   const current = address(tab);
   if (!current?.url.startsWith(home+'/')) {
     if (op === 'document') return {outside:true};
     throw Error();
-  }
-  if (op === 'focus') {
-    await chrome.tabs.update(id,{active:true});
-    await chrome.windows.update(windowId,{focused:true}).catch(()=>{});
-    return {};
   }
   const inject = async (func,args=[]) => {
     const [reply] = await chrome.scripting.executeScript({
@@ -65,6 +62,17 @@ async function operate(channel, request) {
     if (!reply || reply.frameId !== 0 || (doc && reply.documentId !== doc)) throw Error();
     return reply;
   };
+  if (op === 'focus') {
+    // Login may not have a document yet. A turn always keeps its original
+    // document ID, even after a same-URL reload of the tab.
+    if (doc) await inject(()=>true);
+    if (!tab.active) await chrome.tabs.update(id,{active:true});
+    if (!tab.active || !doc) await chrome.windows.update(windowId,{focused:true}).catch(()=>{});
+    const selected = await chrome.tabs.get(id);
+    if (!selected.active || selected.windowId !== windowId || selected.incognito ||
+        !address(selected)?.url.startsWith(home+'/')) throw Error();
+    return {};
+  }
   if (op === 'document') {
     const {documentId,result}=await inject(()=>({
       status:performance.getEntriesByType('navigation')[0]?.responseStatus || 0,
@@ -91,6 +99,7 @@ async function operate(channel, request) {
     if (target(site,path) !== current.url.replace(/\/$/,'') &&
         !(path==='/' && (current.url===home+'/' || site==='deepseek' && /^\/a\/chat\/?$/.test(current.url.slice(home.length)))) &&
         !(site==='gemini' && /^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(current.url.slice(home.length)))) throw Error();
+    await inject(installUploads);
     const result = await inject(site==='gemini' ? bindGemini : bindComposer,[{site,home,prefix,path,binding}]);
     if (!result.result) throw Error();
     return {};

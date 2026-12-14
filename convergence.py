@@ -36,6 +36,10 @@ def _inside_fence(text: str) -> bool:
     return bool(fence)
 
 
+STICKER_RULE = ("在正文结束后另起一行写一个贴合语境的表情，例如【表情：开动啦】。"
+                "使用 1 到 8 个汉字，不加引号、代码框或链接。由本地程序配图，不需要自己画图。")
+
+
 @dataclass(frozen=True)
 class Decision:
     text: str
@@ -51,6 +55,7 @@ class Convergence:
     # 每次运行、每一方的标记均不同，转述对方的话和历史标记都不计票。
     token: str = field(default_factory=lambda: secrets.token_hex(2).upper())
     share_topic: bool = False
+    stickers: bool = False
     pending: str = field(default="", init=False)
 
     def marker(self, speaker: str, *, summary_only: bool = False) -> str:
@@ -59,29 +64,39 @@ class Convergence:
         return f"〔{label}-{side}{self.token}〕"
 
     def instructions(self, speaker: str, *, first: bool, last: bool) -> str:
-        """每端首次说明规则，在各自的最后一次输入提醒随回复总结。"""
-        if not ((first and self.enabled) or (last and self.use_memory)):
+        """首次说明如何展开讨论。各自最后一次发言时提醒收束，轮数上限由主循环控制。"""
+        if not ((first and (self.enabled or self.stickers)) or (last and (self.enabled or self.use_memory))):
             return ""
         rules = ["【本次对话约定】你和另一位讨论者轮流发言。先写给对方的正文。"]
+        if self.stickers:
+            rules.append(STICKER_RULE + "每轮都要有自己的表情。若有收尾或记忆标记，表情行排在标记之前。")
         if self.enabled:
             rules.append(
-                "每轮独立判断是否还有必要继续。若问题已解决、方案已完整只待确认，"
-                "或分歧已充分说明且没有新信息，请以“结论：”开头写简短完整的定案或保留的分歧，"
-                "不再追问。正文后换行，单独写"
+                "围绕原题充分交流。先提出具体看法和理由，再接住对方的细节，补充新信息、例子或反例，"
+                "检验彼此的判断。闲聊、创作或游戏就顺着对方的梗推进情节或玩法。"
+                "不要为凑轮数重复观点或刻意追问。"
+            )
+            if last:
+                rules.append("这是你最后一次发言。给出目前最有用的答案，尚未谈妥的地方如实保留分歧。")
+            else:
+                rules.append("还没听到对方回应你的看法时，先留一个值得接着聊的切入点，不写结束标记。")
+            rules.append(
+                "只有双方都对彼此的关键观点作过实质回应，能说清具体共识及理由，"
+                "原题要求已满足且没有重要遗漏时，才可建议结束。"
+                "此时以“结论：”开头简述共识和依据，不再追问。正文后换行，单独写"
                 + self.marker(speaker) + "。双方连续建议结束才会停止。"
-                "有关键疑问、反例或未完成的要求时请推进讨论，不要建议结束。"
             )
         if self.use_memory:
             if last:
-                condition = "若仍需讨论，改用" if self.enabled else "正文后请另起一行写"
-                rules.append("这是你最后一次发言。" + condition + self.marker(speaker, summary_only=True)
+                condition = "本次不建议结束时，正文后另起一行改用" if self.enabled else "这是你最后一次发言。正文后请另起一行写"
+                rules.append(condition + self.marker(speaker, summary_only=True)
                              + "。必须选用且只用一个标记。")
             rules.append(
                 "仅在写标记时，紧跟标记下一行开始附上本次讨论的记忆总结，简单话题写2条，最多8条，"
                 "一行一条，格式为 类别|关键词1,关键词2|事实。类别限角色、设定、风格、事件，"
                 "事实每条不超过50字。不要记录流程或标记，不加标题、空行或代码框。"
             )
-        else:
+        elif self.enabled:
             rules.append("标记必须独占末行。")
         return "".join(rules)
 
@@ -100,9 +115,10 @@ class Convergence:
         if rules:
             context.append(rules)
         if reply.suggests_end:
-            reminder = "【对方建议收尾】请独立复核，若还有实质问题就继续讨论。"
+            reminder = ("【对方建议收尾】请独立复核。对照原题和双方发言，检查这份结论有没有遗漏、反例或未经确认的假设。"
+                        "不要附和。若双方尚未形成共识或仍有重要缺口，请补充最有价值的一点，不写结束标记。")
             if not rules:
-                reminder += "若同意收尾，请按约定使用自己的标记" + self.marker(speaker) + "。"
+                reminder += "确认信息充分且已达成共识后，按约定使用自己的标记" + self.marker(speaker) + "。"
             context.append(reminder)
         if not context:
             return reply.text

@@ -298,3 +298,103 @@ test('DeepSeek 先挂载空回复占位行时等待正文，不能误认用户�
   });
   assert.equal(await tab.read(3), '完整结论');
 });
+
+async function pendingDeepSeek(t, existing=true) {
+  const tab=await open(t,'deepseek',existing);
+  const text='等待停止\n完整的本轮提问\n【表情：歪头】';
+  await tab.send(text);
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('section:last-child .ds-message').textContent='正在分析图片';
+  });
+  return {tab,text};
+}
+
+test('DeepSeek 同一原页的非空识图占位和暂缺的回显只能等待，恢复完整后只读一次',async t=>{
+  for (const existing of [true,false]) {
+    const {tab,text}=await pendingDeepSeek(t,existing);
+    assert.equal((await tab.evaluate({op:'read'})).status,'changed'); // 扩展 1.1.6
+    await tab.page.evaluate(()=>{
+      const user=document.querySelector('section:nth-last-child(2) .ds-user-message');
+      const reply=document.querySelector('section:last-child .ds-message');
+      const full=user.textContent;
+      setTimeout(()=>{
+        user.textContent=full.slice(0,4);
+        reply.innerHTML='<div class="ds-markdown">不对应完整提问的内容</div>';
+      },350);
+      setTimeout(()=>{
+        user.textContent=full;
+        reply.innerHTML='<div class="ds-markdown ds-assistant-message-main-content">本轮最终答案</div>';
+      },1550);
+    });
+    assert.equal(await tab.read(5),'本轮最终答案');
+    await assertSent(tab.page,text);
+    assert.equal(tab.count,existing?4:2);
+  }
+});
+
+test('DeepSeek 回显持续不符时到原时限停止，不能采纳回复、泄露原文或重发',async t=>{
+  const {tab,text}=await pendingDeepSeek(t);
+  await tab.page.evaluate(()=>{
+    document.querySelector('section:nth-last-child(2) .ds-user-message').textContent='外部消息';
+    document.querySelector('section:last-child .ds-message').innerHTML='<div class="ds-markdown">冒充的回复</div>';
+  });
+  await assert.rejects(tab.read(.75),err=>{
+    assert.match(err.message,/时限.*回显.*不会自动重发/);
+    assert.doesNotMatch(err.message,/外部消息|完整的本轮提问|冒充的回复/);
+    return true;
+  });
+  await assert.rejects(tab.send('不允许重发'),/变化/);
+  await assertSent(tab.page,text);
+});
+
+test('DeepSeek 读回期间切换会话、刷新、额外发言和弹窗直接停止',async t=>{
+  for (const [change,reason] of [
+    [()=>history.pushState({},'','/a/chat/s/other'),/变化/],
+    [null,/关闭|刷新/],
+    [()=>document.querySelector('main').append(document.querySelector('section').cloneNode(true)),/新增消息/],
+    [()=>document.body.insertAdjacentHTML('beforeend','<dialog open>确认</dialog>'),/弹窗/],
+  ]) {
+    const {tab}=await pendingDeepSeek(t);
+    if (change) await tab.page.evaluate(change);
+    else await tab.page.reload();
+    let reads=0;
+    const evaluate=tab.evaluate.bind(tab);
+    tab.evaluate=cmd=>{
+      if (cmd.op==='read') reads++;
+      return evaluate(cmd);
+    };
+    await assert.rejects(tab.read(2),reason);
+    assert.equal(reads,1);
+  }
+});
+
+test('DeepSeek 和 ChatGPT 超时指出最后缺的信号，日志无正文且不再次提交', async t => {
+  for (const [site,stage,detail] of [
+    ['deepseek','busy',/正在生成/],
+    ['deepseek','prompt',/提问/],
+    ['deepseek','response',/本次回复/],
+    ['deepseek','actions',/操作栏/],
+    ['deepseek','body',/正文/],
+    ['chatgpt','actions',/操作栏/],
+  ]) {
+    const tab = await open(t,site);
+    await tab.send('等待停止：保密测试题');
+    await tab.page.evaluate(stage=>{
+      if (stage !== 'busy') document.querySelector('[data-testid="stop-button"]').hidden = true;
+      const main = document.querySelector('main');
+      const reply = main.lastElementChild;
+      if (stage === 'prompt') main.replaceChildren();
+      if (stage === 'response') reply.remove();
+      if (stage === 'actions') reply.querySelector('button').remove();
+      if (stage === 'body') reply.querySelector('.ds-message > .ds-markdown').textContent = '';
+    },stage);
+    await assert.rejects(tab.read(.35),err=>{
+      assert.match(err.message,detail);
+      assert.match(err.message,/时限.*不会自动重发/);
+      assert.doesNotMatch(err.message,/保密测试题|流式文字|内部推理/);
+      return true;
+    });
+    await assertSent(tab.page,'等待停止：保密测试题');
+  }
+});

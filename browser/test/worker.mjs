@@ -1,6 +1,6 @@
 // Only the offline suite launches Playwright. No production process imports this file.
 import {createInterface} from 'node:readline';
-import {WebError} from '../driver.mjs';
+import {WebError,failureReport} from '../driver.mjs';
 import {workspace} from '../worker.mjs';
 
 export async function startWorker(setup) {
@@ -19,7 +19,7 @@ export async function startWorker(setup) {
 
   async function dispatch(cmd) {
     if (!context) {
-      if (!['open', 'login', 'gemini'].includes(cmd.op)) throw new WebError('请先检查连接');
+      if (!['stage', 'open', 'login', 'gemini'].includes(cmd.op)) throw new WebError('请先检查连接');
       try {
         const {chromium} = await import('playwright-core');
         context = await chromium.launchPersistentContext('', {
@@ -50,7 +50,7 @@ export async function startWorker(setup) {
         result = {ok: true, ...await dispatch(JSON.parse(line))};
       } catch (err) {
         // Never relay Playwright traces, page text, auth URLs, cookies or profile paths.
-        result = {ok: false, error: err instanceof WebError ? err.message : '网页操作中断，请检查 Chrome 和登录状态'};
+        result = failureReport(err,'网页操作中断，请检查 Chrome 和登录状态');
       }
       write(result);
       // A profile already owned by another instance may leave no usable

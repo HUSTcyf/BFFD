@@ -70,6 +70,98 @@ class ResumeTests(LocalCase):
         self.assertEqual(saved["messages"][-1]["text"],"来自另一方")
         self.assertEqual(saved["max_rounds"],5)
 
+    def opening(self, first="deepseek"):
+        record = {**legacy(), "mode":"browser", "starter":first, "auto_converge":True,
+                  "messages":self.record["messages"][:1]}
+        runs._write(record)
+        return record
+
+    def test_first_answer_requires_preview_then_resumes_with_other_side_only(self):
+        for first, other in (("deepseek",duel.CHATGPT),("chatgpt",duel.DEEPSEEK)):
+            with self.subTest(first=first):
+                self.driver.reset_mock()
+                record = self.opening(first)
+                self.assertFalse(duel.resume(self.rid, 2, 180, True))
+                self.driver.restore.assert_not_called()
+                self.driver.submit.assert_not_called()
+                threads = {first:self.driver.threads[first]}
+                self.assertEqual(runs.sync_verified(record,"首条公开回答",threads,suggests_end=True),1)
+                saved = runs.get(self.rid)
+                self.assertEqual(saved["status"],"failed")
+                self.assertTrue(saved["use_memory"])
+                self.assertTrue(saved["peer_pending"])
+                self.assertEqual(saved["messages"][1],dict(speaker=first,round=1,text="首条公开回答",
+                                                            ts="",recovered=True,suggests_end=True))
+                self.assertIsNone(runs.sync_verified(saved,"",threads))
+                self.assertEqual(runs.get(self.rid),saved)
+                self.driver.threads = threads
+                self.driver.restore.return_value = ""
+                def receive(*args):
+                    self.driver.threads[other.name.lower()] = "f"*64
+                    return "下一方回答",None,"下一方回答"
+                self.driver.receive.side_effect = receive
+                self.assertTrue(duel.resume(self.rid,2,180,True))
+                self.driver.submit.assert_called_once()
+                target, prompt = self.driver.submit.call_args.args
+                self.assertIs(target,other)
+                self.assertIn(record["topic"],prompt)
+                self.assertIn("【对方发言】\n首条公开回答",prompt)
+                self.assertIn("对方建议收尾",prompt)
+                self.assertNotIn("【恢复对话】",prompt)
+                done = runs.get(self.rid)
+                self.assertEqual([m["speaker"] for m in done["messages"]],["user",first,other.name.lower()])
+                self.assertFalse(done.get("peer_pending"))
+                self.assertFalse(done["use_memory"])
+                self.assertEqual(done["status"],"done")
+                self.assertEqual(set(done["threads"]),{"deepseek","chatgpt"})
+
+    def test_first_answer_cannot_be_forged_from_missing_or_wrong_threads(self):
+        record = self.opening()
+        threads = {"deepseek":"1"*64}
+        for extra,keys in [("",threads),("未核对",{}),("账号不符",{"chatgpt":"2"*64}),
+                           ("不应有两站",self.driver.threads),("〔轮末记忆-D1234〕",threads)]:
+            with self.subTest(extra=extra),self.assertRaises(ValueError):
+                runs.sync_verified(record,extra,keys)
+        for update in [dict(preflight_blocked={"chatgpt":"草稿"}),dict(mode="adb"),dict(game="guess_model"),
+                       dict(threads={"chatgpt":"2"*64}),dict(peer_pending=True),dict(messages=[])]:
+            with self.subTest(update=update),self.assertRaises(ValueError):
+                runs.resume_plan({**record,**update})
+        with self.assertRaises(ValueError):
+            runs.reopen(record,"未经过预览",threads,2,True)
+        self.assertEqual(runs.get(self.rid),record)
+        self.assertFalse((runs.RUNS_DIR/".before-resume").exists())
+
+    def test_first_answer_pins_thread_and_cannot_open_another_blank_after_uncertain_send(self):
+        record = self.opening()
+        threads = {"deepseek":"1"*64}
+        runs.sync_verified(record,"回答",threads)
+        saved = runs.get(self.rid)
+        for extra,keys in [("多余",threads),("",{"deepseek":"2"*64}),("",self.driver.threads)]:
+            with self.subTest(keys=keys),self.assertRaises(ValueError):
+                runs.sync_verified(saved,extra,keys)
+        self.driver.threads = threads
+        self.driver.restore.side_effect = [pc_browser.BrowserError("后手有草稿"),"",""]
+        self.assertFalse(duel.resume(self.rid,2,180,False))
+        self.assertEqual(runs.get(self.rid),saved)
+        self.driver.submit.assert_not_called()
+        self.driver.submit.side_effect = pc_browser.BrowserError("提交状态不明")
+        self.assertFalse(duel.resume(self.rid,2,180,False))
+        self.assertFalse(runs.get(self.rid).get("peer_pending"))
+        self.assertRegex(runs.resume_plan(runs.get(self.rid))["pendingPrompt"],r"^[0-9a-f]{64}$")
+        self.assertEqual(self.driver.submit.call_count,1)
+        self.assertFalse(duel.resume(self.rid,2,180,False))
+        self.assertEqual(self.driver.submit.call_count,1)
+
+    def test_first_answer_at_limit_only_verifies_original_site(self):
+        record = self.opening()
+        self.driver.threads = {"deepseek":"1"*64}
+        self.driver.restore.return_value = ""
+        runs.sync_verified(record,"唯一一轮",self.driver.threads)
+        self.assertTrue(duel.resume(self.rid,1,180,False))
+        self.assertTrue(self.driver.restore.call_args.args[0]["finishOnly"])
+        self.driver.submit.assert_not_called()
+        self.assertEqual(runs.get(self.rid)["end_reason"],"max_rounds")
+
     def test_legacy_duplicate_recovered_after_verification_without_new_seed(self):
         self.assertEqual(runs.get(self.rid),self.record)
         closing = duel.Convergence(enabled=True,token="1234")

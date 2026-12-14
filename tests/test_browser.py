@@ -1,5 +1,7 @@
 """PC 驱动和本地 HTTP 接口。默认离线，BFFD_CHROME_TESTS=1 可在本机运行断网 Chrome。"""
 import http.client
+import base64
+import hashlib
 import io
 import json
 import os
@@ -20,6 +22,36 @@ from tests.fixtures import BrowserCase, FACTS, LINKS, READY, legacy
 
 
 class BrowserTests(BrowserCase):
+    def test_only_explicit_upload_block_for_this_send_is_definitely_unsent(self):
+        window = pc_browser.BrowserSession()
+        for op,files,flag,known in [("send",True,True,True),("send",True,"true",False),
+                                    ("send",True,None,False),("send",False,True,False),("read",True,True,False)]:
+            window.writer=io.StringIO()
+            window.reader=io.StringIO(json.dumps({"ok":False,"error":"未点击发送","uploadBlocked":flag})+"\n")
+            with self.assertRaises(pc_browser.BrowserError) as error:
+                window.request(op,attachments=[{}] if files else [])
+            self.assertEqual(isinstance(error.exception,pc_browser.UploadBlocked),known)
+
+    def test_attachment_confirmation_only_logs_counts_after_click(self):
+        output = io.StringIO()
+        window = pc_browser.BrowserSession()
+        with patch.object(window,"request",return_value={"ok":True,"uploaded":2}), redirect_stdout(output):
+            window.submit(duel.CHATGPT,"私有正文",attachments=[{"name":"私有文件名.pdf"}])
+        self.assertIn("ChatGPT",output.getvalue())
+        self.assertIn("2 个附件",output.getvalue())
+        self.assertNotIn("私有",output.getvalue())
+
+    def test_user_upload_byte_limits(self):
+        file = {"name":"文档.bin","type":"application/octet-stream","data":"AA=="}
+        def sized(n):
+            return dict(file,data=base64.b64encode(bytes(n)).decode("ascii"))
+        maximum = 12*1024*1024
+        self.assertTrue(pc_browser.checked_files([sized(maximum)]))
+        for files in [[sized(maximum+1)],[sized(maximum),dict(file,name="extra")],
+                      [dict(file,name="坏\udfff")],[dict(file,data="AB==")]]:
+            with self.assertRaisesRegex(ValueError,"附件"):
+                pc_browser.checked_files(files)
+
     def test_only_starting_a_new_run_can_request_draft_cleanup(self):
         browser = pc_browser.BrowserSession()
         with patch.object(browser, "request", return_value={"sites":READY}) as wire, \
@@ -154,6 +186,19 @@ class BrowserTests(BrowserCase):
         self.assertNotIn("preflight_blocked", runs.load_all()[0])
         driver.submit.assert_called_once()
 
+    def test_first_timeout_keeps_only_a_digest_of_the_actual_opening_prompt(self):
+        seed = "【角色】只有测试才能看到\n\n【本轮主题】猫？\n\n请基于以上记忆，接着这个主题聊。"
+        with patch.object(pc_browser,"BrowserSession") as session,patch.object(memory,"build_seed",return_value=seed):
+            driver = session.return_value.__enter__.return_value
+            driver.receive.side_effect = pc_browser.BrowserError("读取超时")
+            self.assertFalse(duel.run("猫？",duel.DEEPSEEK,duel.CHATGPT,mode="browser",auto_converge=False))
+        record, = runs.load_all()
+        expected = hashlib.sha256("【角色】只有测试才能看到【本轮主题】猫?请基于以上记忆,接着这个主题聊。".encode()).hexdigest()
+        self.assertEqual(runs.resume_plan(record)["pendingPrompt"],expected)
+        self.assertNotIn("只有测试才能看到",str(record))
+        runs.sync_verified(record,"首轮",{"deepseek":"a"*64})
+        self.assertNotIn("pending_prompt",runs.get(record["id"]))
+
     def test_init_does_not_overwrite_on_partial_extraction(self):
         with patch.object(pc_browser, "BrowserSession") as session, patch.object(memory, "save_facts") as save:
             driver = session.return_value.__enter__.return_value
@@ -189,6 +234,66 @@ class BrowserServerTests(BrowserCase):
             data = json.loads(response.read())
             self.assertEqual(response.status, expected, (path, data))
             return data
+
+    def test_local_render_route_and_explicit_opt_in(self):
+        with patch.object(server,"start_job",return_value={"ok":True}) as start:
+            self.call("/api/start",{"topic":"清早", "stickers":True})
+            self.assertIn("stickers",start.call_args.args[0])
+            self.call("/api/start",{"topic":"清早"})
+            self.assertNotIn("stickers",start.call_args.args[0])
+            self.call("/api/start",{"topic":"清早","stickers":1},expected=400)
+            self.call("/api/start",{"game":"guess_model","stickers":True},expected=400)
+        body = {"speaker":"gemini","caption":"早安"}
+        self.call("/api/stickers/render",{**body,"path":"file"},expected=400)
+        self.call("/api/stickers/render",{**body,"caption":"无效\n"},expected=400)
+        with patch("stickers.render",return_value=None):
+            self.call("/api/stickers/render",body,expected=503)
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (500).to_bytes(4,"big")*2 + b"mock"
+        rid = runs.start("早安","deepseek",1,False)["id"]
+        self.assertTrue(runs.save_sticker(rid,"1",png))
+        with patch("stickers.render",return_value=png):
+            for url, payload in [("/api/stickers/render",body),(f"/api/runs/{rid}/stickers/1.png",None)]:
+                with closing(http.client.HTTPConnection("127.0.0.1",self.port,timeout=4)) as conn:
+                    conn.request("POST" if payload else "GET",url,json.dumps(payload) if payload else None,
+                                 {"Content-Type":"application/json"})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.getheader("Content-Type"), "image/png")
+                    self.assertEqual(resp.read(),png)
+        self.call(f"/api/runs/{rid}/stickers/2.png",expected=404)
+
+    def test_files_private_for_starter_or_explicit_both(self):
+        file = {"name": "计划.pdf", "type": "application/pdf", "data": "JVBERgAB/w=="}
+        payload = {"topic":"聊聊计划", "starter":"deepseek", "attachments":[file]}
+        with patch.object(server, "start_job", return_value={"ok":True}) as start:
+            self.call("/api/start", payload)
+            self.assertEqual(start.call_args.kwargs["attachments"], [file])
+            self.assertEqual(start.call_args.kwargs["recipients"], ["deepseek"])
+            self.assertNotIn(file["name"], str(start.call_args.args))
+            self.assertNotIn(file["data"], str(start.call_args.args))
+            self.call("/api/start", {**payload,"attachment_scope":"both"})
+            self.assertCountEqual(start.call_args.kwargs["recipients"], ["chatgpt", "deepseek"])
+            config.save({"starter":"chatgpt"})
+            self.call("/api/start", payload, expected=400)
+            self.assertNotIn("attachments", self.call("/api/state")["config"])
+
+    def test_invalid_uploads_never_reach_the_worker_or_config(self):
+        file = {"name":"私密.txt", "type":"text/plain", "data":"AQID"}
+        with patch.object(server,"start_job") as start, patch.object(server,"_visible_session") as session:
+            for files in [None, "file", [file]*6, [file,file], [dict(file,path="test")],
+                          [dict(file,name="../私密")], [dict(file,data="AQID=")], [dict(file,type="\n")]]:
+                payload = {"topic":"测试", "starter":"deepseek", "attachments":files}
+                self.call("/api/start",payload,expected=400)
+                self.call("/api/gemini/topics",payload,expected=400)
+            payload = {"topic":"测试", "starter":"deepseek", "attachments":[file]}
+            for extra in ({"attachment_scope":"all"},{"game":"guess_model"}):
+                self.call("/api/start",{**payload,**extra},expected=400)
+            self.call("/api/config",payload,expected=400)
+            self.assertNotIn("attachments",config.load())
+            config.save({"mode":"adb"})
+            self.call("/api/start",payload,expected=400)
+            self.call("/api/gemini/topics",payload,expected=400)
+            start.assert_not_called()
+            session.assert_not_called()
 
     def test_state_and_control_without_phone(self):
         self.assertIsNone(self.call("/api/state")["device"])
@@ -360,10 +465,66 @@ class BrowserServerTests(BrowserCase):
             self.assertEqual(runs.get(rec["id"]),rec)
             self.assertFalse(server._busy())
 
+    def test_first_turn_api_previews_before_resume_and_only_accepts_a_local_thread_hint(self):
+        record = {**legacy(), "mode":"browser","messages":legacy()["messages"][:1]}
+        runs._write(record)
+        select = {"id":record["id"],"ended":record["ended"],"messages":1}
+        body = {**select,"mode":"browser","auto_converge":True,"max_rounds":config.get("max_rounds")}
+        window = Mock()
+        link = LINKS["deepseek"]
+        key = hashlib.sha256(link.encode()).hexdigest()
+        with patch.object(server,"_browser_window",window),patch.object(server,"start_job",return_value={"ok":True}) as job:
+            self.call("/api/resume",body,expected=400)
+            for update in ({"extra":"伪造的回复"},{"threads":{"deepseek":key}},{"first_url":LINKS["chatgpt"]},
+                           {"first_url":"https://chat.deepseek.com/share/fake"},{"first_url":None}):
+                self.call("/api/runs/sync",{**select,**update},expected=400)
+            window.sync.assert_not_called()
+            job.assert_not_called()
+            selected = {**select,"first_url":link+"?private=redacted#fragment"}
+            window.sync.return_value = {"extra":"答复","threads":{"deepseek":"a"*64}}
+            self.call("/api/runs/sync",selected,expected=400)
+            self.assertEqual(runs.get(record["id"]),record)
+            window.sync.return_value = {"extra":"答复","threads":{"deepseek":key}}
+            self.assertEqual(self.call("/api/runs/sync",selected),{"ok":True,"recovered":1})
+            plan = window.sync.call_args.args[0]
+            self.assertEqual(plan["threads"],{"deepseek":key})
+            self.assertEqual(plan["turns"],[])
+            self.assertTrue(plan["firstOnly"])
+            saved = runs.get(record["id"])
+            self.assertTrue(saved["peer_pending"])
+            self.assertNotIn(link,str((plan,saved)))
+            self.assertNotIn("redacted",str((plan,saved)))
+            self.call("/api/runs/sync",{**selected,"messages":2},expected=400)
+            self.call("/api/resume",body,expected=400)
+            job.assert_not_called()
+            self.assertTrue(self.call("/api/resume",{**body,"messages":2})["ok"])
+            self.assertEqual(job.call_args.kwargs["resume_id"],record["id"])
+            self.assertFalse(job.call_args.kwargs.get("review"))
+            window.submit.assert_not_called()
+
+    def test_resume_requires_displayed_review_choice_and_uses_it_for_this_job(self):
+        rec, body = self.legacy_selection()
+        body.update(mode="browser", max_rounds=5, auto_converge=True)
+        with patch.object(server,"_browser_window",Mock()), \
+                patch.object(server,"start_job",return_value={"ok":True}) as job:
+            for enabled in (True, False):
+                config.save({"gemini_review":enabled})
+                stale = [{"gemini_review":not enabled},{"gemini_review":int(enabled)}]
+                if enabled:
+                    stale.append({})  # 旧页面明确承诺恢复不发点评，不能悄悄改变行为。
+                for update in stale:
+                    error = self.call("/api/resume",{**body,**update},expected=400)
+                    self.assertIn("点评",error["error"])
+                job.assert_not_called()
+                self.call("/api/resume",{**body,"gemini_review":enabled})
+                self.assertEqual(job.call_args.kwargs["resume_id"],rec["id"])
+                self.assertIs(job.call_args.kwargs["review"],enabled)
+                job.reset_mock()
+
     def test_resume_api_requires_active_visible_original_window_and_current_record(self):
         rec, body = self.legacy_selection()
         config.save({"max_rounds":10,"auto_converge":True,"use_memory":True,"gemini_review":True})
-        body.update(mode="browser", max_rounds=10, auto_converge=True)
+        body.update(mode="browser", max_rounds=10, auto_converge=True, gemini_review=True)
         with patch.object(server,"start_job",return_value={"ok":True}) as job:
             self.call("/api/resume", body, expected=409)
             with patch.object(server,"_browser_window", Mock()):
@@ -375,7 +536,7 @@ class BrowserServerTests(BrowserCase):
                 args = job.call_args
                 self.assertEqual(args.args[0],["duel.py","--resume",rec["id"],"browser","10","converge"])
                 self.assertEqual(args.kwargs["resume_id"],rec["id"])
-                self.assertFalse(args.kwargs.get("review"))
+                self.assertTrue(args.kwargs["review"])
                 self.assertTrue(config.get("gemini_review"))
                 self.assertTrue(config.get("use_memory"))
                 rec["status"] = "done"

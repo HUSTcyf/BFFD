@@ -1,7 +1,7 @@
 import {createInterface} from 'node:readline';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as wait} from 'node:timers/promises';
-import {ChatTab, providers, WebError} from './driver.mjs';
+import {ChatTab, providers, WebError, failureReport} from './driver.mjs';
 import {workspace} from './worker.mjs';
 import {listen} from './channel.mjs';
 
@@ -35,7 +35,7 @@ class Tab {
   }
   async bringToFront(){
     if (this.justActivated) {this.justActivated=false;return;}
-    await this.call('focus');
+    await this.call('focus',{doc:this.doc});
   }
   async evaluateHandle(_fn,{path}) {
     if (!this.doc) {
@@ -138,10 +138,10 @@ try {
       if (cmd.op==='connect') {write({ok:true});continue;}
       // Preserve document identities during send/read. Losing a document aborts the turn.
       context.login=cmd.op==='login';
-      if (!['send','read'].includes(cmd.op)) await context.refresh();
+      if (!['stage','send','read'].includes(cmd.op)) await context.refresh();
       write({ok:true,...await run(cmd)});
     } catch(err) {
-      write({ok:false,error:err instanceof WebError ? err.message : '扩展连接中断，请核对官网。不会自动重发。'});
+      write(failureReport(err,'扩展连接中断，请核对官网。不会自动重发。'));
       if(!run) break;
     }
   }

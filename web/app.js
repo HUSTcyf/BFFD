@@ -36,6 +36,138 @@
     generationError: '',
   };
   const webMode = () => S.state?.config?.mode === 'browser';
+  // Keep File objects in this page only. Each draft has a separate destination.
+  const emptyMedia = () => ({files:[], scope:'starter', stickers:false});
+  let media = {manual:emptyMedia(), gemini:emptyMedia(), topics:emptyMedia()};
+
+  function releaseMedia() {
+    media = {manual:emptyMedia(), gemini:emptyMedia(), topics:emptyMedia()};
+    $('chatFiles').value = $('topicFiles').value = $('topicFileError').textContent = '';
+  }
+
+  const bytesLabel = n => n < 1024 ? n+' B' :
+    n < 1024*1024 ? Math.ceil(n/1024)+' KiB' : (n/1024/1024).toFixed(1)+' MiB';
+  const totalBytes = files => files.reduce((n,file)=>n+file.size,0);
+
+  function changeFiles(key,files) {
+    const draft = media[key];
+    let error = '';
+    if (files.length > 5 || totalBytes(files) > 12*1024*1024)
+      error = '最多选择 5 个文件，合计不超过 12 MiB';
+    else if (files.some(f=>!f.size)) error = '无法添加空文件';
+    else if (files.some(({name})=>!name.trim() || name!==name.trim() || /[\\/:*\x00-\x1f\x7f]/.test(name) ||
+        new TextEncoder().encode(name).length>255)) error = '文件名过长或包含不支持的字符';
+    else if (new Set(files.map(f=>f.name)).size!==files.length) error = '有重名文件，请先移除或改名';
+    if (key==='topics') $('topicFileError').textContent = error;
+    if (error) return key==='topics' ? undefined : toast(error,'err');
+    if (!files.length) draft.scope = 'starter';
+    draft.files = files;
+    draft.starter = S.state.config.starter;
+    if (key==='topics') clearTopics();
+    renderConnection();
+  }
+
+  function renderFiles(key, id, locked) {
+    const root = $(id);
+    const files = media[key].files;
+    root.hidden = !files.length;
+    const list = root.querySelector('.file-list');
+    if (list.displayedFiles !== files) {
+      list.displayedFiles = files;
+      list.replaceChildren(...files.map((file,index)=>{
+        const chip = document.createElement('span');
+        chip.className = 'file-chip';
+        const name = document.createElement('span');
+        name.textContent = name.title = file.name;
+        const size = document.createElement('small');
+        size.textContent = bytesLabel(file.size);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label','移除 '+file.name);
+        remove.onclick = () => changeFiles(key,files.filter((_,i)=>i!==index));
+        chip.append(name,size,remove);
+        return chip;
+      }));
+      root.querySelector('.file-total').textContent = files.length+'/5 个 · '+bytesLabel(totalBytes(files))+' / 12 MiB';
+    }
+    list.querySelectorAll('button').forEach(b=>b.disabled=locked);
+  }
+
+  function renderMedia(locked) {
+    const web = webMode();
+    if (!web && Object.values(media).some(m=>m.files.length || m.stickers)) releaseMedia();
+    for (const key of ['manual','gemini']) {
+      const m = media[key];
+      if (m.files.length && m.starter!==S.state?.config?.starter) {
+        media[key] = emptyMedia();
+        toast('发起方已更改，请重新选择开局附件','err');
+      }
+    }
+    const draft = media[S.kind];
+    $('fileTools').hidden = $('topicFileTools').hidden = !web;
+    $('stickerMode').setAttribute('aria-pressed',String(draft.stickers));
+    $('stickerNote').hidden = !draft.stickers;
+    $('stickerNote').textContent = S.state?.browser?.sticker_installed===false
+      ? '未找到表情渲染器，本局仅发文字。安装请运行 npm ci --prefix browser --omit=dev'
+      : '本局用短句配图，随正文提交给对方。末轮与点评只在本地展示。';
+    $('attachmentScope').value = draft.scope;
+    const starter = SPEAKER[S.state?.config?.starter]?.sub;
+    $('attachmentScope').options[0].textContent = '仅发给 '+(starter || '发起方');
+    for (const id of ['chooseChatFiles','chooseTopicFiles','chatFiles','topicFiles','stickerMode','attachmentScope'])
+      $(id).disabled = locked || !web;
+    renderFiles(S.kind,'chatAttachments',locked);
+    renderFiles('topics','topicAttachments',locked);
+  }
+
+  async function encodeFiles(files) {
+    const result = [];
+    for (const file of files) {
+      const data = await new Promise((resolve,reject)=>{
+        const reader = new FileReader();
+        reader.onerror = reader.onabort = ()=>reject(new Error('无法读取附件，请重新选择文件'));
+        reader.onload = ()=>resolve(reader.result.slice(reader.result.indexOf(',')+1));
+        reader.readAsDataURL(file);
+      });
+      const type = /^[\w.+-]{1,64}\/[\w.+-]{1,128}$/.test(file.type) ? file.type : 'application/octet-stream';
+      result.push({name:file.name,type,data});
+    }
+    return result;
+  }
+
+  function bindMedia() {
+    for (const [button,input,area,kind] of [
+      ['chooseChatFiles','chatFiles','composer',()=>S.kind],
+      ['chooseTopicFiles','topicFiles','topicDialog',()=>'topics']
+    ]) {
+      const add = files => {
+        if ($(input).disabled || !files.length) return;
+        const key = kind();
+        changeFiles(key,[...media[key].files,...files]);
+      };
+      $(button).onclick = () => $(input).click();
+      $(input).onchange = () => { add($(input).files); $(input).value = ''; };
+      $(area).ondragover = event => {
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        if (!$(input).disabled) $(area).classList.add('is-dragging');
+      };
+      $(area).ondragleave = event => {
+        if (!$(area).contains(event.relatedTarget)) $(area).classList.remove('is-dragging');
+      };
+      $(area).ondrop = event => {
+        $(area).classList.remove('is-dragging');
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        add(event.dataTransfer.files);
+      };
+    }
+    $('stickerMode').onclick = () => {
+      media[S.kind].stickers = !media[S.kind].stickers;
+      renderConnection();
+    };
+    $('attachmentScope').onchange = () => { media[S.kind].scope = $('attachmentScope').value; };
+  }
 
   // ---------------------------------------------------------------- 工具
 
@@ -185,6 +317,7 @@
     for (const button of document.querySelectorAll('.hist-delete'))
       button.disabled = !!(S.action || browser?.checking || (job?.running && job.record_id === button.dataset.delete));
     renderGemini(locked);
+    renderMedia(locked);
     renderResume(locked);
     if (S.disconnected) {
       $('modeDesc').textContent = '本地服务断开，暂时无法确认窗口状态。';
@@ -301,8 +434,13 @@
   }
 
   function canResume(r) {
-    return !!r?.id && ['failed','stopped'].includes(r.status) && !r.end_reason &&
-      !r.game && r.messages?.length >= 2 && !S.state.job?.running;
+    if (!r?.id || !['failed','stopped'].includes(r.status) || r.end_reason || r.game || S.state.job?.running)
+      return false;
+    const first = r.messages?.[0];
+    return r.messages?.length >= 2 || (r.mode === 'browser' && !Object.hasOwn(r,'preflight_blocked') &&
+      r.messages?.length === 1 && Object.hasOwn(SPEAKER,r.starter) && first?.speaker === 'user' &&
+      first.round === 0 && !first.sealed && typeof r.topic === 'string' && !!r.topic.trim() &&
+      first.text?.trim() === r.topic.trim());
   }
 
   function renderResume(locked) {
@@ -310,23 +448,51 @@
     const messages = r?.messages || [];
     const cfg = S.state?.config;
     const available = canResume(r);
+    const first = available && messages.length === 1;
+    const link = $('firstUrl');
+    link.hidden = !first || !!r.threads?.[r.starter];
+    if (link.hidden || link.dataset.run !== r?.id) link.value = '';
+    link.dataset.run = first ? r.id : '';
+    link.readOnly = locked;
+    $('startBtn').querySelector('span').textContent = available ? '另开新局' : '开始对话';
     $('resumeBar').hidden = !available;
+    $('firstCheckBtn').hidden = !first;
+    $('firstCheckBtn').disabled = true;
     $('resumeBtn').disabled = true;
     if (!available) return;
+    const starter = SPEAKER[r.starter]?.sub;
+    const peer = r.starter === 'deepseek' ? 'ChatGPT' : 'DeepSeek';
     const duplicate = pendingReply(r);
     const next = messages.length - Number(duplicate);
     const limit = cfg.max_rounds;
     const issue = !webMode() ? '请先在设置中切换到 PC 网页模式' :
-      !S.state.browser?.window_open ? '请先在设置中打开两个官网，选中各自的原会话' :
+      !S.state.browser?.window_open ? '请先在设置中连接 Chrome 并打开原会话' :
       next - 1 > limit ? '已记录的轮数超过当前上限，请先调整设置' : '';
+    const note = S.syncNote?.id === r.id ? S.syncNote.text : '';
+    if (first) {
+      $('resumeTitle').textContent = `第 1 轮 · 待核对 ${starter} 回复`;
+      $('resumeHint').textContent = issue || note || `请打开 ${starter} 原会话。核对只补回完整回复，不会发送消息。`;
+      link.placeholder = `有多个 ${starter} 标签时，粘贴原会话链接`;
+      $('firstCheckBtn').disabled = !!(locked || issue);
+      return;
+    }
     const agreed = cfg.auto_converge && messages.length >= 3 && messages.slice(-2).every(m=>m.suggests_end === true);
     const from = duplicate ? `第 ${next} 轮重复，先核对官网回复` :
-      agreed ? '双方均建议收尾，核对后结束，不再发送' :
-      next > limit ? '核对末轮后结束' : `从第 ${next} 轮继续`;
+      agreed ? '双方均建议收尾，核对后结束，不再转发' :
+      next > limit ? '核对末轮后结束' : `从第 ${next} 轮继续 · ${next%2 ? starter : peer}`;
     $('resumeTitle').textContent = `${from} · 总上限 ${limit} 轮 · 自动收尾${cfg.auto_converge ? '开' : '关'}`;
-    const note = S.syncNote?.id === r.id ? S.syncNote.text : '';
-    $('resumeHint').textContent = issue ? issue + '。本次不读写记忆，不点评。' :
-      note || '仅在两个官网的原会话中续聊。本次不读写记忆，不点评。';
+    const blocked = messages.at(-1)?.sticker?.status === 'unsent';
+    const payload = blocked ? '原题、公开回复和表情' : '原题和公开回复';
+    const hint = r.peer_pending && next <= limit ?
+      `请确认上方回复。继续后将${payload}发到 ${peer} 空白会话，不重发给 ${starter}。` +
+        (blocked ? '开局附件不会重传。' : '') :
+      blocked && next <= limit && !agreed && r.threads?.deepseek && r.threads?.chatgpt ?
+        '请保留官网草稿。继续时核对两边原会话，正文和表情一致时复用原图，不重复上传。' :
+      '继续前会核对原会话。';
+    const policy = cfg.gemini_review ?
+      '恢复时不读写记忆。正常结束后将主题和公开发言节选发给 Gemini 点评一次。' :
+      '恢复时不读写记忆，不点评。';
+    $('resumeHint').textContent = (issue ? issue + '。' : note || hint) + policy;
     $('resumeBtn').disabled = !!(locked || issue);
   }
 
@@ -466,6 +632,27 @@
     box.scrollTop = streamProgress * (box.scrollHeight - box.clientHeight);
   }
 
+  function withSticker(run, message, slot) {
+    const meta = message.sticker;
+    const original = {text:esc(message.text), image:''};
+    if (!meta || !/^[0-9]{8}-[0-9]{6}(?:-[0-9]{6})?$/.test(run.id) ||
+        !/^(?:[1-9][0-9]{0,8}|review)$/.test(slot)) return original;
+    if (meta.status==='text' || meta.missing) {
+      original.image = '<small class="sticker-caption">表情仅显示文字</small>';
+      return original;
+    }
+    const status = {local:'本地展示',sent:'已随正文提交',unsent:'正文和表情均未发送',
+      unconfirmed:run.status==='running'?'等待提交':'提交未确认'};
+    if (!Object.hasOwn(status,meta.status)) return original;
+    const url = '/api/runs/'+run.id+'/stickers/'+slot+'.png';
+    const text = String(message.text).replace(/\n【表情[：:]([^】\n]+)】$/, (line,caption)=>
+      caption===meta.caption ? '' : line).trimEnd();
+    return {text:esc(text),image:`<figure class="sticker">
+      <a href="${url}" download="bffd-${slot}.png" title="下载表情">
+        <img width="500" height="500" loading="lazy" src="${url}" alt="表情 · ${esc(meta.caption)}">
+      </a><figcaption class="sticker-caption">${status[meta.status]}</figcaption></figure>`};
+  }
+
   function renderStream() {
     const box = $('stream');
     const run = currentRun();
@@ -521,6 +708,7 @@
 
       const sp = SPEAKER[m.speaker] || SPEAKER.deepseek;
       const isLatest = i === latestIdx;
+      const content = withSticker(run,m,m.round);
       parts.push(`
         <div class="msg msg--${esc(m.speaker)}${isLatest ? ' is-latest' : ''}">
           <img class="msg-avatar" src="${sp.avatar}" alt="${esc(sp.name)}">
@@ -534,7 +722,7 @@
                 m.suggests_end ? '<span class="msg-end">建议收尾</span>' :
                 isLatest ? '<span class="msg-new">最新</span>' : ''}
             </div>
-            <div class="msg-bubble">${esc(m.text)}</div>
+            <div class="msg-bubble">${content.text}</div>${content.image}
           </div>
         </div>`);
     });
@@ -567,9 +755,10 @@
     }
     if (run.review) {
       const done = run.review.status === 'done';
+      const content = withSticker(run,run.review,'review');
       parts.push(`<aside class="cat-review"><span class="cat-face" aria-hidden="true"></span>
         <div><b>猫娘 · Gemini ${done ? '点评' : '未完成点评'}</b>
-        <p>${esc(done ? run.review.text : run.review.error)}</p></div></aside>`);
+        <p>${done ? content.text : esc(run.review.error)}</p>${done ? content.image : ''}</div></aside>`);
     }
     box.innerHTML = parts.join('');
 
@@ -746,6 +935,7 @@
     S.runId = S.starting = S.cues = S.pickedMemory = S.syncNote = null;
     S.logView = 'hidden';
     S.drafts = {manual:'', gemini:''};
+    releaseMedia();
     clearTopics();
     $('cuePreview').replaceChildren();
     $('topicDialog').close();
@@ -778,6 +968,7 @@
         // 用户可能已经开始编辑下一个字段，保存回执只更新摘要。
         if (S.state) S.state.config = config;
         renderConfigHints(config);
+        if (canResume(currentRun())) renderConnection();
         if (!quiet) toast('配置已保存', 'ok');
         return true;
       } catch (e) {
@@ -816,6 +1007,7 @@
       return;
     }
     const mode = S.state.config.mode;
+    const draft = media[S.kind];
     S.action = 'start';
     renderConnection();
     try {
@@ -825,11 +1017,19 @@
         throw new Error('运行模式已改变，请核对后重新开始');
       }
       const body = { topic, mode, gemini_review: $('cfgReview').checked };
+      if (draft !== media[S.kind]) throw new Error('设置已更改，请核对本局附件');
+      if (draft.stickers) body.stickers = true;
+      if (draft.files.length) {
+        body.starter = draft.starter;
+        body.attachment_scope = draft.scope;
+        body.attachments = await encodeFiles(draft.files);
+      }
       if (S.kind === 'gemini') {
         body.use_memory = S.pickedMemory ?? S.state.config.use_memory;
         body.share_topic = true;
       }
       const job = await api('/api/start', body);
+      media[S.kind] = emptyMedia();
       S.drafts[S.kind] = '';
       $('topicInput').value = '';
       if (S.kind === 'gemini') {
@@ -871,20 +1071,21 @@
     }
   }
 
-  // 只响应用户点选历史，不在轮询、刷新或切回浏览器时反复读取官网。
+  // 只响应点选历史或核对按钮，不在轮询、刷新或切回浏览器时反复读取官网。
   async function syncSelection() {
     const run = currentRun();
     if (!canResume(run) || run.id !== S.runId || S.action || !webMode() ||
         !S.state.browser?.window_open || S.state.browser.checking || S.state.gemini?.phase) return;
     S.action = 'sync';
+    const link = !$('firstUrl').hidden && $('firstUrl').value.trim();
     const note = S.syncNote = {id:run.id, text:'正在核对已打开的原会话，不会发送消息…'};
     renderConnection();
     try {
       const result = await api('/api/runs/sync', {
-        id:run.id, ended:run.ended || '', messages:run.messages.length,
+        id:run.id, ended:run.ended || '', messages:run.messages.length, ...(link ? {first_url:link} : {}),
       });
-      note.text = (result.recovered ? `已从官网补回第 ${result.recovered} 轮` : '已核对官网原会话') +
-        '。恢复时不读写记忆，不点评。';
+      note.text = result.recovered === 1 || run.peer_pending ? '' :
+        (result.recovered ? `已从官网补回第 ${result.recovered} 轮。` : '已核对官网原会话。');
       await refresh();
     } catch (e) {
       note.text = '本地记录未改动。' + e.message;
@@ -942,7 +1143,7 @@
       await requireSavedConfig();
       const {max_rounds,auto_converge} = S.state.config;
       await api('/api/resume', {id:run.id,mode:'browser',max_rounds,auto_converge,
-        ended:run.ended || '',messages:run.messages.length});
+        gemini_review:$('cfgReview').checked,ended:run.ended || '',messages:run.messages.length});
       S.runId = run.id;
       S.starting = null;
       leaveDraft();
@@ -1110,7 +1311,7 @@
     $('topicDisclosure').textContent = (use ?
       '仅发送上方勾选的摘录，开始对话后按常规记忆规则检索和更新。' :
       '本局不用 BFFD 记忆，会请 Gemini 设计双人游戏。') +
-      (web && use ? '先公开取材，再另开对话创作，共请求两次。' :
+      (web && (use || media.topics.files.length) ? '先公开取材，再另开对话创作，共请求两次。' :
         web ? '一次请求，邀请 Gemini 搜索公开网页。' : '一次请求，要求 Gemini 不联网。');
     const cooldown = Math.ceil((S.availableAt - Date.now()) / 1000);
     clearTimeout(S.cooldownTimer);
@@ -1131,8 +1332,14 @@
     renderConnection();
     let problem;
     try {
-      if (action === 'topics') await requireSavedConfig();
-      else await configQueue;
+      if (action === 'topics') {
+        const draft = media.topics;
+        await requireSavedConfig();
+        if (draft.files.length) {
+          if (draft!==media.topics || !webMode()) throw new Error('模式已更改，请重新选择附件');
+          body = {...body,attachments:await encodeFiles(draft.files)};
+        }
+      } else await configQueue;
       startPolling();
       if (action === 'login') toast('请在 Gemini 标签登录后保持窗口打开。','ok');
       return await api('/api/gemini/' + action, body);
@@ -1195,6 +1402,7 @@
     const options = {use_memory:use, web_search:search, selected:use ? selection() : undefined};
     const result = await geminiRequest('topics', options);
     if (!result) return;
+    media.topics = emptyMedia();
     S.batch = options;
     S.topics = result.topics;
     const choices = S.topics.map((topic, i) => {
@@ -1316,6 +1524,10 @@
 
     $('startBtn').onclick = startRun;
     $('resetChatBtn').onclick = resetChat;
+    $('firstCheckBtn').onclick = () => {
+      S.runId = currentRun()?.id;
+      syncSelection();
+    };
     $('resumeBtn').onclick = resumeRun;
     $('topicInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && S.kind === 'manual') {
@@ -1324,6 +1536,7 @@
       }
     });
     bindGemini();
+    bindMedia();
 
     $('stopBtn').onclick = stopRun;
     $('toggleLogBtn').onclick = () => {

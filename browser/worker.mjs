@@ -1,4 +1,4 @@
-import { ChatTab, WebError, providers } from './driver.mjs';
+import { ChatTab, WebError, checkFiles, providers } from './driver.mjs';
 import { resumeExisting, threadKey } from './resume.mjs';
 
 // Reuse a unique matching page in the paired Chrome window.
@@ -12,6 +12,10 @@ export function workspace(context, notify = () => {}) {
   let firstSend = true;
   let resumeNext = null;
   let host;
+  // Between the panel and its child process the connection is handed off
+  // without writing the files to disk or putting them on a command line.
+  let staged, opening, expiry;
+  const expire = () => { staged = null; };
 
   async function selectTab(site, previous, link, newRun = false) {
     let page;
@@ -42,6 +46,22 @@ export function workspace(context, notify = () => {}) {
   }
 
   async function execute(cmd) {
+    const batch = staged;
+    staged = null;
+    clearTimeout(expiry);
+    if (!['send','read'].includes(cmd.op)) opening = null;
+    if (cmd.op === 'stage') {
+      prepared = false;
+      checkFiles(cmd.attachments,5,12);
+      if (!cmd.attachments.length || !/^\d{8}-\d{6}(?:-\d{6})?$/.test(cmd.id) ||
+          !Array.isArray(cmd.sites) || !cmd.sites.length || cmd.sites.length>2 ||
+          !cmd.sites.every(site=>Object.hasOwn(providers,site))) throw new WebError('附件接收方无效');
+      staged = {id:cmd.id,sites:new Set(cmd.sites),files:cmd.attachments};
+      // An aborted process start must not keep a batch alive indefinitely.
+      expiry = setTimeout(expire,60000);
+      expiry.unref();
+      return {};
+    }
     if (cmd.op === 'resume' || cmd.op === 'sync') {
       prepared = false;
       resumeNext = null;
@@ -68,7 +88,7 @@ export function workspace(context, notify = () => {}) {
       if (site.status !== 'ready') throw new WebError('Gemini · ' + site.message + '。未发送。');
       await host.confirmReady();
       host.used = true;
-      await host.send(cmd.text);
+      await host.send(cmd.text,cmd.attachments);
       const text = await host.read(cmd.timeout, appChoice => notify({progress: {appChoice}}));
       return {text, links:host.links || []};
     }
@@ -79,6 +99,11 @@ export function workspace(context, notify = () => {}) {
     }
     if (cmd.op === 'open') {
       prepared = false;
+      if (cmd.uploadKey || batch) {
+        if (!batch || batch.id!==cmd.uploadKey || cmd.newRun!==true || cmd.histories)
+          throw new WebError('本局开场附件已失效，未发送');
+        opening = batch;
+      }
       resumeNext = null;
       firstSend = true;
       tabs = cmd.histories ? histories : homes;
@@ -114,6 +139,7 @@ export function workspace(context, notify = () => {}) {
         }));
       }
       prepared = Object.values(sites).every(info => info.status === 'ready');
+      if (!prepared) opening = null;
       return {sites};
     }
     const tab = tabs.get(cmd.site);
@@ -129,8 +155,11 @@ export function workspace(context, notify = () => {}) {
       // Once filling starts the outcome could be uncertain. Never reuse that
       // document for a different topic, even if the click fails.
       tab.used = true;
-      await tab.send(cmd.text);
-      return {};
+      const files = opening?.sites.delete(cmd.site)
+        ? [...opening.files,...(cmd.attachments || [])] : cmd.attachments;
+      if (!opening?.sites.size) opening = null;
+      await tab.send(cmd.text,files);
+      return files?.length ? {uploaded:files.length} : {};
     }
     if (cmd.op === 'read') {
       const text = await tab.read(cmd.timeout);
@@ -144,6 +173,7 @@ export function workspace(context, notify = () => {}) {
       return await execute(cmd);
     } catch (err) {
       prepared = false;
+      opening = null;
       throw err;
     }
   };

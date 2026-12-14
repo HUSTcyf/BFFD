@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 import os
 import shutil
+import subprocess
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -57,7 +59,8 @@ class OfflineChromeTests(BrowserCase):
 
     def prepare_panel(self):
         root = self.root
-        for file in ["pc_browser.py", "duel.py", "config.py", "runs.py", "memory.py", "convergence.py", "game.py"]:
+        for file in ["pc_browser.py", "duel.py", "config.py", "runs.py", "memory.py", "convergence.py", "game.py",
+                     "stickers.py"]:
             shutil.copyfile(pc_browser.ROOT / file, root / file)
         self.use(patch.object(server, "ROOT", root))
         config.save({"mode": "browser", "wait_timeout": 8, "gemini_timeout": 30})
@@ -78,6 +81,49 @@ class OfflineChromeTests(BrowserCase):
         self.assertEqual(state["exit"], 0, state["log"])
         return state["log"]
 
+    def test_both_files_stickers_and_review_across_real_pipes(self):
+        self.use(patch.dict(os.environ,BFFD_TEST_UPLOADS="1"))
+        self.prepare_panel()
+        # The isolated child uses the installed local renderer, but its history stays in the test folder.
+        with (self.root / "stickers.py").open("a",encoding="utf-8") as f:
+            f.write(f"\nPROGRAM=Path({str(pc_browser.ROOT / 'browser/stickers.mjs')!r})\n")
+        file = {"name":"仅用于验收的材料.pdf","type":"application/pdf","data":"JVBERgAB/w=="}
+        config.save(dict(max_rounds=3, use_memory=False, auto_converge=False, gemini_review=True))
+        with server.ThreadingHTTPServer(("127.0.0.1",0),server.Handler) as panel:
+            threading.Thread(target=panel.serve_forever,args=(.05,),daemon=True).start()
+            try:
+                check = subprocess.run(["node",str(pc_browser.ROOT / "browser/test/panel-upload.mjs"),
+                                        str(panel.server_port)],capture_output=True,timeout=70)
+            finally:
+                panel.shutdown()
+        log = server.job_state()["log"]
+        self.assertEqual(check.returncode,0,(check.stderr.decode("utf-8","replace"),log))
+        record, = runs.load_all()
+        self.assertEqual([m["text"].splitlines()[0] for m in record["messages"][1:]],
+                         ["附件 1 个，表情 0 个","附件 2 个，表情 1 个","附件 1 个，表情 1 个"])
+        self.assertEqual([m["sticker"]["status"] for m in record["messages"][1:]],["sent","sent","local"])
+        self.assertEqual(record["review"]["sticker"]["status"],"local")
+        for slot in ["1","2","3","review"]:
+            self.assertTrue(runs.read_sticker(record["id"],slot))
+        self.assertFalse(memory.load_memory())
+        saved = json.dumps([server.full_state(),record,log],ensure_ascii=False)
+        for item in (file["name"],file["data"],"iVBORw0K"):
+            self.assertNotIn(item,saved)
+        data, status = server.gemini_action("topics",{"attachments":[file],"use_memory":False,"web_search":True})
+        self.assertEqual(status,200)
+        self.assertTrue(data["topics"])
+        self.assertNotIn(file["name"],str(data))
+        # Round 2 remains paired on the sites. Recover the 3rd and resume with its PNG only.
+        missing = {**record, "messages":record["messages"][:3],"end_reason":"","status":"failed"}
+        missing.pop("review")
+        runs._write(missing)
+        rid = record["id"]
+        self.run_job(["duel.py","--resume",rid,"browser","4","no-converge"],resume_id=rid)
+        resumed = runs.get(rid)
+        self.assertTrue(resumed["messages"][3]["recovered"])
+        self.assertEqual(resumed["messages"][4]["text"].splitlines()[0],"附件 1 个，表情 1 个")
+        self.assertEqual(resumed["messages"][4]["sticker"]["status"],"local")
+
     def test_recovered_second_vote_finishes_without_a_third_send(self):
         self.prepare_panel()
         self.run_job(["duel.py","几点观鸟？","10","deepseek","browser","converge"])
@@ -94,7 +140,8 @@ class OfflineChromeTests(BrowserCase):
                     self.assertEqual(server.sync_history(selection),({"ok":True,"recovered":2},200))
                     self.assertTrue(runs.get(rid)["messages"][-1]["suggests_end"])
                     self.assertEqual(runs.get(rid)["status"],"failed")
-                log = self.run_job(["duel.py","--resume",rid,"browser","10","converge"], resume_id=rid)
+                log = self.run_job(["duel.py","--resume",rid,"browser","10","converge"],
+                                   resume_id=rid,review=sync)
                 done = runs.get(rid)
                 self.assertEqual(done["end_reason"],"converged")
                 self.assertEqual(len(done["messages"]),3)
@@ -102,6 +149,52 @@ class OfflineChromeTests(BrowserCase):
                 self.assertTrue(done["messages"][-1]["suggests_end"])
                 self.assertEqual(done["messages"][-1]["text"],original["messages"][-1]["text"])
                 self.assertFalse(any("[wait]" in line for line in log))
+                self.assertEqual("review" in done, sync)
+                if sync:
+                    self.assertEqual(done["review"]["status"],"done")
+
+    def test_first_timeout_sync_then_real_child_continues_without_reseeding(self):
+        self.prepare_panel()
+        config.save({"max_rounds":4,"use_memory":True,"gemini_review":True})
+        owner = server._browser_window
+        topic = "这是什么样的小猫？"
+        prompt = "【说话风格】简短\n\n【本轮主题】"+topic+"\n\n请基于以上记忆，接着这个主题聊。"
+        prompt += "\n\n"+duel.Convergence(use_memory=True, token="A142").instructions(
+            "deepseek",first=True,last=False)
+        self.assertTrue(owner.prepare(duel.DEEPSEEK,duel.CHATGPT))
+        owner.submit(duel.DEEPSEEK,prompt,first=True)
+        with self.assertRaises(pc_browser.BrowserError):
+            owner.request("read",site="deepseek",timeout=.03)
+        time.sleep(.65)
+        record = runs.start(topic,"deepseek",4,True,mode="browser")
+        runs.add_message(record,"user",topic,0)
+        runs.finish(record,"failed")
+        rid = record["id"]
+        sel = dict(id=rid,ended=record["ended"],messages=1)
+        self.assertEqual(server.sync_history(sel),({"ok":True,"recovered":1},200))
+        preview = runs.get(rid)
+        self.assertTrue(preview["peer_pending"])
+        self.assertTrue(preview["messages"][1]["suggests_end"])
+        self.assertTrue(preview["messages"][1]["recovered"])
+        self.assertEqual(preview["messages"][1]["text"],"结论：周日九点集合。带上纸。")
+        self.assertEqual(server.sync_history({**sel,"messages":2}),({"ok":True,"recovered":None},200))
+        self.assertFalse(server.job_state()["running"])
+        log = self.run_job(["duel.py","--resume",rid,"browser","4","no-converge"],resume_id=rid,review=True)
+        result, = runs.load_all()
+        self.assertEqual((result["id"], result["status"],result["end_reason"]),(rid,"done","max_rounds"))
+        self.assertEqual(result["messages"][:2],preview["messages"])
+        self.assertEqual([m["text"] for m in result["messages"][2:]],
+                         ["第1条完整回复，来自ChatGPT","第2条完整回复，来自DeepSeek","第2条完整回复，来自ChatGPT"])
+        self.assertEqual(set(result["threads"]),{"deepseek","chatgpt"})
+        self.assertNotIn("peer_pending",result)
+        self.assertEqual(result["review"]["status"],"done")
+        self.assertEqual(sum("点评已保存" in line for line in log),1)
+        self.assertFalse(any("不发起点评" in line for line in log))
+        self.assertFalse(memory.load_memory())
+        self.assertIs(server._browser_window,owner)
+        self.assertNotRegex(json.dumps(result,ensure_ascii=False),r"说话风格|〔|\|")
+        backups = sorted((runs.RUNS_DIR/".before-resume").glob("*.json"))
+        self.assertEqual([json.loads(b.read_text(encoding="utf8")) for b in backups],[record,preview])
 
     def test_check_is_read_only_then_start_clears_restored_draft(self):
         self.prepare_panel()

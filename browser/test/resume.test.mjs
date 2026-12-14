@@ -1,8 +1,12 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import { assertSent, contextFor, open } from './fixtures.mjs';
 import { threadKey } from '../resume.mjs';
 import { workspace } from '../worker.mjs';
+import {mountDeepSeekDraft} from './upload-fixture.mjs';
 
 const guestPrompt = '【本轮主题】周末去哪？\n\n【本次对话约定】正文后换行，单独写〔建议结束-G1A2B〕。\n\n【对方发言】\n我想去读书。';
 
@@ -40,7 +44,7 @@ async function existingPair(t, {different=false, extra=false} = {}) {
 
 // DeepSeek uses the same Markdown class in an unlabelled reasoning block and
 // in the public answer. The adjacent action row uses CSS icons, without SVG.
-function modernDeepSeekReply({icons = 7, inBody = false, primary = true} = {}) {
+function modernDeepSeekReply({icons = 7, inBody = false, primary = true, wrappers = 0} = {}) {
   const row = document.querySelector('main section:last-child .ds-message');
   const answer = row.querySelector(':scope > .ds-markdown');
   row.parentElement.querySelector('button')?.remove();
@@ -52,7 +56,59 @@ function modernDeepSeekReply({icons = 7, inBody = false, primary = true} = {}) {
   toolbar.innerHTML = ('<div role="button" class="ds-button ds-button--iconLabelTertiary ' +
     'ds-button--icon ds-button--capsule ds-button--xs"><span></span></div>').repeat(icons);
   (inBody ? answer : row.parentElement).append(toolbar);
+  for (let i=0; i<wrappers; i++) {
+    const layer = document.createElement('div');
+    row.replaceWith(layer);
+    layer.append(row);
+  }
 }
+
+test('保留 DeepSeek 的表情草稿，核对两站与旧约定，手动继续时复用图片且只发一次',async t=>{
+  const {pages,execute,resume}=await existingPair(t);
+  const ds=pages.deepseek, gpt=pages.chatgpt;
+  await gpt.locator('.whitespace-pre-wrap').evaluate((el,text)=>el.textContent=text,guestPrompt);
+  const threads={deepseek:threadKey('deepseek',ds.url()),chatgpt:threadKey('chatgpt',gpt.url())};
+  const reply='我选图书馆。';
+  const parts=['【恢复对话】\n\n【本轮主题】周末去哪？\n\n【本次对话约定】〔建议结束-D','〕\n\n【对方发言】\n'+reply];
+  const file=caption=>({name:'bffd-chatgpt-2.png',type:'image/png',data:execFileSync(process.execPath,
+    [fileURLToPath(new URL('../stickers.mjs',import.meta.url))],
+    {input:JSON.stringify({speaker:'chatgpt',caption}),timeout:10000}).toString('base64')});
+  const good=file('看书'), wrong=file('喝茶');
+  const plan={...resume,turns:[...resume.turns,reply],threads,stagedSticker:{parts,file:good}};
+  const text=parts.join('1A2B');
+  const send={op:'send',site:'deepseek',text:parts.join('ABCD'),attachments:[good]};
+  await ds.evaluate(mountDeepSeekDraft,{text,data:good.data});
+  for (const diff of [{threads:{}},{stagedSticker:undefined},{stagedSticker:{parts,file:wrong}},
+      {stagedSticker:{parts:[text+'改'],file:good}},{stagedSticker:{parts:[parts.join('0123')],file:good}}]) {
+    await assert.rejects(execute({...plan,...diff}),/未发送|草稿|预览|不匹配/);
+    await assertSent(ds);
+  }
+  const result=await execute({...plan,op:'sync'});
+  assert.deepEqual(result,{threads,extra:'',suggestsEnd:false});
+  await assert.rejects(execute(send),/未就绪/);
+  assert.equal(await ds.locator('textarea').inputValue(),text);
+  assert.equal(await ds.evaluate(()=>window.fileChanges),0);
+  await assertSent(ds);
+  await execute(plan);
+  await assert.rejects(execute({...send,attachments:[wrong]}),/附件|变化|草稿/);
+  await execute(plan);
+  await ds.locator('textarea').fill(text+'私有草稿');
+  await assert.rejects(execute(send),/变化|草稿/);
+  assert.equal(await ds.locator('textarea').inputValue(),text+'私有草稿');
+  await ds.locator('textarea').fill(text);
+  await execute(plan);
+  await ds.locator('.strip img').evaluate(el=>el.after(el.cloneNode()));
+  await assert.rejects(execute(send),/附件|预览|变化/);
+  await ds.locator('.strip img').last().evaluate(el=>el.remove());
+  await assertSent(ds);
+  await execute(plan);
+  await assertSent(ds);
+  await execute(send);
+  assert.equal((await execute({op:'read',site:'deepseek',timeout:6})).thread,threads.deepseek);
+  assert.equal(await ds.evaluate(()=>window.fileChanges),0);
+  await assertSent(ds,send.text);
+  await assertSent(gpt);
+});
 
 test('同步只读当前两个原标签，不允许跳转、写草稿或启用发送', async t => {
   const {execute,pages,resume,openSidebar} = await existingPair(t);
@@ -66,6 +122,107 @@ test('同步只读当前两个原标签，不允许跳转、写草稿或启用�
   await assertSent(pages.chatgpt);
   await openSidebar();
   await assert.rejects(execute({...sync,threads:result.threads}),/ChatGPT.*原会话/);
+});
+
+for (const starter of ['deepseek','chatgpt']) {
+  test('首轮核对 · '+starter+' 未落盘时只补回原站，确认后绑定空白后手且不动旧会话', async t=>{
+    const other=starter==='deepseek'?'chatgpt':'deepseek';
+    const local=await contextFor(t);
+    const execute=workspace(local);
+    const origins={deepseek:'https://chat.deepseek.com/',chatgpt:'https://chatgpt.com/'};
+    const first=await local.newPage(),old=await local.newPage(),peer=await local.newPage();
+    await first.goto(origins[starter]+(starter==='deepseek'?'a/chat/s/first':'c/first'));
+    await old.goto(origins[other]+(other==='deepseek'?'a/chat/s/other':'c/other'));
+    await peer.goto(origins[other]);
+    const side=starter==='deepseek'?'D':'G';
+    const topic='猫的性格？';
+    const prompt='【说话风格】温柔\n\n【本轮主题】'+topic+'\n\n请基于以上记忆，接着这个主题聊。'+
+      '\n\n【本次对话约定】正文后换行，单独写〔建议结束-'+side+'1A2B〕。';
+    const answer='结论：爱晒太阳。';
+    await first.locator('.ds-user-message,.whitespace-pre-wrap').evaluate((el,v)=>el.textContent=v,prompt);
+    await first.locator('.ds-message > .ds-markdown,[data-message-author-role=assistant] > .markdown')
+      .evaluate((el,v)=>el.textContent=v,answer+'\n〔建议结束-'+side+'1A2B〕\n角色|小猫|测试记忆');
+    if (starter==='deepseek') await first.evaluate(modernDeepSeekReply,{wrappers:2});
+    const opening={topic,starter,turns:[],threads:{},firstOnly:true};
+    const nav=[];
+    local.on('request',r=>{if(r.isNavigationRequest())nav.push(r.url());});
+    local.on('page',()=>nav.push('new'));
+    await assert.rejects(execute({...opening,op:'resume'}),/首轮/);
+    const found=await execute({...opening,op:'sync'});
+    assert.deepEqual(found,{extra:answer,threads:{[starter]:threadKey(starter,first.url())},suggestsEnd:true});
+    await assert.rejects(execute({op:'send',site:other,text:'不得偷跑'}),/未就绪/);
+    const ready={...opening,threads:found.threads,turns:[answer]};
+    assert.equal((await execute({...ready,op:'sync'})).extra,'');
+    const editor=peer.locator('textarea,[contenteditable]');
+    await editor.fill('我还在写');
+    await assert.rejects(execute({...ready,op:'resume'}),/草稿|未发送/);
+    assert.equal(await editor.evaluate(el=>el.value || el.innerText),'我还在写');
+    await editor.fill('');
+    await execute({...ready,op:'resume'});
+    await assert.rejects(execute({op:'send',site:starter,text:topic}),/发言方/);
+    await execute({...ready,op:'resume'});
+    await execute({op:'send',site:other,text:answer});
+    const reply=await execute({op:'read',site:other,timeout:5});
+    assert.equal(reply.thread,threadKey(other,peer.url()));
+    await execute({op:'send',site:starter,text:reply.text});
+    await assertSent(peer,answer);
+    await assertSent(first,reply.text);
+    await assertSent(old);
+    assert.deepEqual(nav,[]);
+  });
+}
+
+test('首轮核对 · 同站多个候选须指定原页，题目、会话、轮数或正文不符时拒绝', async t=>{
+  const {pages,resume,execute,other}=await existingPair(t,{extra:true});
+  const page=pages.chatgpt;
+  const plan={...resume,op:'sync',firstOnly:true,starter:'chatgpt',turns:[]};
+  await page.locator('.whitespace-pre-wrap').evaluate((el,t)=>el.textContent=t,resume.topic);
+  await assert.rejects(execute(plan),/多个.*链接/);
+  const threads={chatgpt:threadKey('chatgpt',page.url())};
+  const cmd={...plan,threads};
+  await assert.rejects(execute({...cmd,topic:'周末'}),/不匹配/);
+  await assert.rejects(execute({...cmd,threads:{chatgpt:'a'.repeat(64)}}),/原会话/);
+  await assert.rejects(execute({...cmd,op:'resume',turns:['他人的发言']}),/不符/);
+  assert.equal((await execute(cmd)).extra,'我选图书馆。');
+  await page.evaluate(()=>{const main=document.querySelector('main');main.innerHTML+=main.innerHTML;});
+  await assert.rejects(execute(cmd),/首轮|进度/);
+  for(const tab of [other,...Object.values(pages)]) await assertSent(tab);
+});
+
+test('首轮核对 · 后手没有空白页时只在确认继续后新开，拒绝已变化的首轮', async t=>{
+  const local=await contextFor(t);
+  const execute=workspace(local);
+  const first=await local.newPage(), unrelated=await local.newPage();
+  await first.goto('https://chat.deepseek.com/a/chat/s/first');
+  await unrelated.goto('https://chatgpt.com/c/other');
+  const cmd={op:'sync',starter:'deepseek',topic:'先前对话',turns:[],firstOnly:true};
+  const {extra,threads}=await execute(cmd);
+  assert.equal(local.pages().length,2);
+  const ready={...cmd,op:'resume',turns:[extra],threads};
+  await execute(ready);
+  assert.equal(local.pages().length,3);
+  const blank=local.pages().find(p=>p.url()==='https://chatgpt.com/');
+  assert.ok(blank);
+  await first.locator('.ds-message > .ds-markdown').evaluate(el=>el.textContent='重新生成的回答');
+  await assert.rejects(execute({op:'send',site:'chatgpt',text:extra}),/变化/);
+  for(const page of local.pages()) await assertSent(page);
+});
+
+test('首轮核对 · 新局同题不同提问不能补回，恢复后第 2 轮再中断按实际转发的内容核对', async t=>{
+  const {execute,resume,pages}=await existingPair(t);
+  const digest=text=>createHash('sha256').update(text.normalize('NFKC').replace(/\s+/gu,'')).digest('hex');
+  const original=resume.topic+'\n\n【本次对话约定】单独写〔建议结束-D1234〕。';
+  const other=guestPrompt.replace('G1A2B','G5678');
+  await pages.deepseek.locator('.ds-user-message').evaluate((el,s)=>el.textContent=s,original);
+  await pages.chatgpt.locator('.whitespace-pre-wrap').evaluate((el,s)=>el.textContent=s,other);
+  const sync={...resume,op:'sync',turns:[],firstOnly:true};
+  await assert.rejects(execute({...sync,pendingPrompt:digest(original.replace('D1234','D9999'))}),/不匹配/);
+  const {threads}=await execute({...sync,pendingPrompt:digest(original)});
+  const retry={...resume,op:'sync',threads};
+  await assert.rejects(execute({...retry,pendingPrompt:digest(guestPrompt)}),/不匹配/);
+  const second=await execute({...retry,pendingPrompt:digest(other)});
+  assert.equal(second.extra,'我选图书馆。');
+  for(const page of Object.values(pages)) await assertSent(page);
 });
 
 test('第 2 轮未落盘时，凭首站会话和同局的主题、收尾标记、完整回显唯一定位后手标签', async t => {
@@ -173,6 +330,48 @@ test('DeepSeek 普通转发也只读最终回答，不能把同一行的思考�
   assert.equal(await tab.read(3),'公开回答');
 });
 
+test('DeepSeek 正文外多层容器时仍能读到本轮操作栏，转发和核对取同一份公开回答', async t => {
+  const tab = await open(t,'deepseek');
+  await tab.send('等待停止');
+  await tab.page.evaluate(modernDeepSeekReply, {wrappers:2});
+  await tab.page.evaluate(() => {
+    document.querySelector('[data-testid="stop-button"]').hidden = true;
+    document.querySelector('.ds-assistant-message-main-content').textContent = '这一轮的结论';
+  });
+  assert.equal((await tab.evaluate({op:'read'})).status,'answer');
+  assert.equal(await tab.read(3),'这一轮的结论');
+  await assertSent(tab.page,'等待停止');
+  const {execute,pages,resume} = await existingPair(t);
+  await pages.deepseek.evaluate(modernDeepSeekReply,{wrappers:1});
+  assert.equal((await execute({...resume,op:'sync'})).extra,'我选图书馆。');
+  await assertSent(pages.deepseek);
+});
+
+test('DeepSeek 嵌套区不借用旧轮、输入框、代码、思考区、隐藏或正文之前的复制操作', async t => {
+  const tab = await open(t,'deepseek',true);
+  await tab.send('等待停止');
+  await tab.page.evaluate(modernDeepSeekReply,{wrappers:2,icons:0});
+  await tab.page.evaluate(() => {
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    const row = document.querySelector('section:last-child .ds-message');
+    const turn = row.closest('section');
+    const copy = '<button aria-label="复制"></button>';
+    row.querySelector('.ds-assistant-message-main-content').innerHTML = '<p>公开结论</p><pre>'+copy+'</pre>';
+    row.insertAdjacentHTML('beforebegin',copy);
+    turn.insertAdjacentHTML('beforeend','<details>'+copy+'</details><div hidden>'+copy+'</div>');
+    turn.parentElement.insertAdjacentHTML('beforeend',copy);
+    document.querySelector('form').insertAdjacentHTML('beforeend',copy);
+  });
+  assert.equal((await tab.evaluate({op:'read'})).status,'waiting');
+  await tab.page.evaluate(() => {
+    document.querySelector('main > button').remove();
+    document.querySelector('main section:last-child').insertAdjacentHTML('beforeend',
+      '<div role="group"><button aria-label="复制答案"></button></div>');
+  });
+  assert.equal(await tab.read(3),'公开结论');
+  await assertSent(tab.page,'等待停止');
+});
+
 test('DeepSeek 回复只有正文内图标、零散图标或多个不明正文时禁止恢复', async t => {
   for (const options of [{inBody:true},{icons:2},{primary:false}]) {
     const {execute,pages,resume} = await existingPair(t);
@@ -192,6 +391,56 @@ test('DeepSeek 明确的最终正文暂时隐藏时不把旁边的推理当成�
     document.querySelector('.ds-assistant-message-main-content').hidden = true;
   });
   assert.equal((await tab.evaluate({op:'read'})).status,'waiting');
+});
+
+test('DeepSeek 已标明的公开正文不依赖 Markdown 样式，隐藏或不唯一时继续等待', async t => {
+  const tab = await open(t,'deepseek');
+  await tab.send('等待停止');
+  await tab.page.evaluate(modernDeepSeekReply);
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden = true;
+    const answer=document.querySelector('.ds-assistant-message-main-content');
+    answer.classList.remove('ds-markdown');
+    answer.innerHTML='<p>公开第一行</p><p>公开第二行</p>';
+    answer.style.display='none';
+  });
+  const result=()=>tab.evaluate({op:'read'});
+  assert.equal((await result()).status,'waiting');
+  await tab.page.evaluate(()=>{
+    const answer=document.querySelector('.ds-assistant-message-main-content');
+    answer.style.display='';
+    answer.after(answer.cloneNode(true));
+  });
+  assert.equal((await result()).status,'waiting');
+  await tab.page.evaluate(()=>{
+    document.querySelectorAll('.ds-assistant-message-main-content')[1].remove();
+    document.querySelector('section:last-child .ds-message').firstElementChild.remove();
+  });
+  assert.equal((await result()).text,'公开第一行\n公开第二行');
+  assert.equal(await tab.read(3),'公开第一行\n公开第二行');
+  await assertSent(tab.page,'等待停止');
+});
+
+test('DeepSeek 同组图标按钮换形状仍可读回，分散按钮和无关图标不足以确认完成', async t=>{
+  const tab=await open(t,'deepseek');
+  await tab.send('等待停止');
+  await tab.page.evaluate(modernDeepSeekReply,{wrappers:1,icons:3});
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('.ds-assistant-message-main-content').textContent='结论';
+    const buttons=document.querySelectorAll('section:last-child .ds-button');
+    for(const el of buttons) el.classList.replace('ds-button--capsule','ds-button--square');
+    const another=document.createElement('div');
+    buttons[2].closest('section').append(another);
+    another.append(buttons[2]);
+  });
+  assert.equal((await tab.evaluate({op:'read'})).status,'waiting');
+  await tab.page.evaluate(()=>{
+    const buttons=document.querySelectorAll('section:last-child .ds-button');
+    buttons[0].parentElement.append(buttons[2]);
+  });
+  assert.equal((await tab.evaluate({op:'read'})).text,'结论');
+  assert.equal(await tab.read(3),'结论');
 });
 
 test('原会话最后一条回复操作栏稍晚出现时只等待原页，不新开、不发送', async t => {

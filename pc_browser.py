@@ -1,6 +1,7 @@
 """纯 PC 网页驱动。使用普通 Chrome 和限定在一个窗口内的本地扩展。"""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -27,6 +28,38 @@ SITES = {
 
 class BrowserError(RuntimeError):
     """只显示可操作的信息，避免把网页、登录参数等传给日志。"""
+
+
+class UploadBlocked(BrowserError):
+    """附件校验失败，驱动明确尚未向扩展发出点击发送命令。"""
+
+
+def checked_files(files: list) -> list:
+    """只接收用户从本地选择的字节，永不解析路径、URL 或模型给出的资源。"""
+    left = 12 * 1024 * 1024
+    if not isinstance(files, list) or len(files) > 5:
+        raise ValueError("每次最多选择 5 个附件")
+    names = set()
+    for file in files:
+        if (not isinstance(file, dict) or set(file) != {"name", "type", "data"}
+                or not all(isinstance(v, str) for v in file.values())):
+            raise ValueError("附件格式无效")
+        name, mime, data = file["name"], file["type"], file["data"]
+        if (not name.strip() or name != name.strip() or name in names or name in (".", "..")
+                or re.search(r'[\\/:*\x00-\x1f\x7f\ud800-\udfff]', name) or len(name.encode()) > 255
+                or not re.fullmatch(r'[\w.+-]{1,64}/[\w.+-]{1,128}', mime, re.ASCII)):
+            raise ValueError("附件文件名重复、过长或格式无效")
+        if not data or len(data) > ((left+2)//3)*4:
+            raise ValueError("附件不能为空，合计最多 12 MiB")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise ValueError("附件内容无效") from None
+        left -= len(raw)
+        if left < 0 or base64.b64encode(raw).decode("ascii") != data:
+            raise ValueError("附件内容无效或超过 12 MiB")
+        names.add(name)
+    return files
 
 
 class PreflightError(BrowserError):
@@ -168,11 +201,13 @@ class BrowserSession:
             raise BrowserError("请选择要打开的官网")
         self.request("login", site=site, budget=55)
 
-    def gemini(self, action: str, text: str = "") -> dict:
+    def gemini(self, action: str, text: str = "", *, attachments=None) -> dict:
         if action not in ("check", "ask"):
             raise BrowserError("Gemini 仅支持检查或提问")
         if (action == "ask") != bool(text.strip()):
             raise BrowserError("Gemini 请求与操作不符")
+        if attachments and action != "ask":
+            raise BrowserError("只有 Gemini 提问可携带附件")
         timeout = config.get("gemini_timeout") if action == "ask" else 0
 
         def progress(update):
@@ -180,7 +215,8 @@ class BrowserSession:
 
         try:
             return self.request("gemini", action=action, text=text, timeout=timeout, progress=progress,
-                                budget=130 + timeout)
+                                budget=130 + timeout + (75 if attachments else 0),
+                                **({"attachments": checked_files(attachments)} if attachments else {}))
         finally:
             self.awaiting_app_choice = False
 
@@ -222,12 +258,15 @@ class BrowserSession:
         finally:
             watchdog.cancel()
         if not reply.get("ok"):
+            if op == "send" and args.get("attachments") and reply.get("uploadBlocked") is True:
+                raise UploadBlocked(reply.get("error") or "附件检查未通过，未点击发送")
             raise BrowserError(reply.get("error") or "网页操作失败，请检查连接")
         return reply
 
     def inspect(self, histories=None, *, progress=None, new_run=False) -> dict:
         # 包含 Chrome 启动、首次导航和用户在官网手动验证的时间。
-        return self.request("open", budget=165, progress=progress,
+        key = os.environ.get("BFFD_UPLOAD_KEY") if new_run and histories is None else ""
+        return self.request("open", budget=165, progress=progress, **({"uploadKey":key} if key else {}),
                             histories=checked_histories(histories) if histories else None,
                             newRun=new_run and histories is None)["sites"]
 
@@ -258,21 +297,29 @@ class BrowserSession:
     def sync(self, plan: dict) -> dict:
         """只核对已打开的官网原会话。不会导航、准备发送或新建窗口。"""
         if not self.active():
-            raise BrowserError("请先在专用 Chrome 中选中两条原会话")
-        return self.request("sync", budget=25, **plan)
+            raise BrowserError("请先连接 Chrome 并打开原会话")
+        return self.request("sync", budget=95 if plan.get("stagedSticker") else 25, **plan)
 
     def restore(self, plan: dict) -> str:
-        """核对用户选中的两条官网历史，绝不走新建对话的 open 流程。"""
-        result = self.request("resume", budget=100, **plan)
+        """复核原页。单站已达上限时只读核对，不打开后手。"""
+        op = "sync" if plan.get("finishOnly") else "resume"
+        result = self.request(op, budget=100, **plan)
         self.threads = result["threads"]
         self.recovered_vote = result.get("suggestsEnd") is True
         if os.environ.get("BFFD_UI_BROWSER") == "1":
             states = {site: {"status":"ready", "message":"已核对原会话"} for site in SITES}
+            for site in SITES.keys() - self.threads.keys():
+                states[site] = ({"status":"ready", "message":"空白新会话已就绪"} if op == "resume" else
+                                {"status":"idle", "message":"无需发送"})
             print(STATE_PREFIX + json.dumps(states), flush=True)
         return result["extra"]
 
-    def submit(self, spec, text, *, first=False, draft=None):
-        self.request("send", site=spec.name.lower(), text=text)
+    def submit(self, spec, text, *, first=False, draft=None, attachments=None):
+        result = self.request("send", site=spec.name.lower(), text=text,
+                              budget=95 if attachments or os.environ.get("BFFD_UPLOAD_KEY") else 35,
+                              **({"attachments":attachments} if attachments else {}))
+        if type(result.get("uploaded")) is int and result["uploaded"] > 0:
+            print(f"  [附件] 已向 {spec.name} 随正文提交 {result['uploaded']} 个附件")
         return True
 
     def receive(self, src, dst, timeout, prompt, closing, remaining):

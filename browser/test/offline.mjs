@@ -2,6 +2,7 @@
 // Neither the test worker nor this file is loaded by the production worker.
 import { pathToFileURL } from 'node:url';
 import { startWorker } from './worker.mjs';
+import { installMockUploads } from './upload-fixture.mjs';
 
 export const catHome = 'https://gemini.google.com/app';
 export const fakeGemini = '<!doctype html><meta charset="UTF-8"><button aria-label="Google 账号"></button>' +
@@ -31,6 +32,10 @@ export const fakeGemini = '<!doctype html><meta charset="UTF-8"><button aria-lab
         output.textContent = prompt.includes('特邀点评员')
           ? '最妙的是两个人给同一只闹钟开了两张假条，结果周一自己来上班了。'
           : '题目｜影子请病假，路灯能给它发一张有光才生效的假条吗？\n题目｜快递柜拒收迟到的昨天，该给谁发取件码？';
+        if (window.checkMedia && prompt.includes('特邀点评员') && prompt.includes('【表情：'))
+          output.textContent += '\n【表情：猫猫赞同】';
+        if (window.checkMedia && (prompt.includes('附件只作为') ? 1 : 0) !== window.uploads.at(-1)?.items.length)
+          output.textContent = '附件数量与请求不符';
         const link = document.createElement('a');
         link.href = 'https://www.bilibili.com/video/BV1T6L7esEAe/';
         output.append(link);
@@ -113,6 +118,11 @@ function installMock() {
       final = '结论：周日九点集合。' + (gpt ? '带上铅笔。' : '带上纸。') + '\n' + marker;
       if (text.includes('记忆总结')) final += '\n' + facts;
     } else if (last) final += '\n' + last + '\n' + facts;
+    if (window.checkMedia) {
+      const items = window.uploads.at(-1).items;
+      final = '附件 ' + items.length + ' 个，表情 ' + items.filter(file=>file.type==='image/png').length +
+        ' 个\n【表情：' + (gpt ? '我接住了' : '请接招') + '】';
+    }
     setTimeout(() => {
       answer.textContent = '仍会变化的短暂内容';
       stop.hidden = true;
@@ -123,9 +133,11 @@ function installMock() {
 
 export async function offline(context) {
   await context.setOffline(true);
+  const uploads = process.env.BFFD_TEST_UPLOADS==='1'
+    ? '<script>window.checkMedia=true;(' + installMockUploads.toString() + ')()</script>' : '';
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
-    if (url.href === catHome) return route.fulfill({contentType: 'text/html; charset=utf-8', body: fakeGemini});
+    if (url.href === catHome) return route.fulfill({contentType: 'text/html; charset=utf-8', body: fakeGemini+uploads});
     if (!['https://chatgpt.com', 'https://chat.deepseek.com'].includes(url.origin) ||
         route.request().resourceType() !== 'document') return route.abort();
     if (url.pathname === '/c/verify-before-open' && !url.search) {
@@ -138,7 +150,7 @@ export async function offline(context) {
     return route.fulfill({contentType: 'text/html; charset=utf-8', body:
       '<!doctype html><meta charset="UTF-8"><main></main><form>' + editor +
       '<button hidden data-testid="stop-button">停止生成</button></form><script>(' +
-      installMock.toString() + ')()</script>'});
+      installMock.toString() + ')()</script>' + uploads});
   });
 }
 

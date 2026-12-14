@@ -104,21 +104,57 @@
       </div>
 
       <aside id="resumeBar" class="resume-bar" hidden>
-        <div><strong id="resumeTitle"></strong><span id="resumeHint"></span></div>
-        <button class="btn btn--ghost" type="button" id="resumeBtn" disabled aria-describedby="resumeTitle resumeHint">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5v14M9 5v14l11-7z"/></svg>
-          恢复对话
-        </button>
+        <div class="resume-info">
+          <strong id="resumeTitle"></strong>
+          <span id="resumeHint" role="status"></span>
+          <input type="url" class="input" id="firstUrl" autocomplete="off" spellcheck="false" maxlength="4096"
+            aria-label="发起方原会话链接（可选）" title="只用于核对当前 Chrome 窗口已打开的会话，不保存链接" hidden>
+        </div>
+        <div class="resume-actions">
+          <button class="btn btn--primary" type="button" id="firstCheckBtn" disabled hidden
+            aria-describedby="resumeTitle resumeHint">核对首轮</button>
+          <button class="btn btn--primary" type="button" id="resumeBtn" disabled aria-describedby="resumeTitle resumeHint">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5v14M9 5v14l11-7z"/></svg>
+            继续对话
+          </button>
+        </div>
       </aside>
 
       <!-- 底部：新建对话的输入条 -->
       <div class="composer" id="composer">
-        <div class="topic-choices">
-          <div class="topic-modes" id="topicModes" role="group" aria-label="出题方式">
-            <button type="button" data-kind="manual" aria-pressed="true">手动出题</button>
-            <button type="button" data-kind="gemini" aria-pressed="false" aria-haspopup="dialog" aria-controls="topicDialog"><span class="cat-face" aria-hidden="true"></span>Gemini 出题</button>
+        <div class="compose-tools">
+          <div class="topic-choices">
+            <div class="topic-modes" id="topicModes" role="group" aria-label="出题方式">
+              <button type="button" data-kind="manual" aria-pressed="true">手动出题</button>
+              <button type="button" data-kind="gemini" aria-pressed="false" aria-haspopup="dialog" aria-controls="topicDialog"><span class="cat-face" aria-hidden="true"></span>Gemini 出题</button>
+            </div>
+          </div>
+          <div class="file-tools" id="fileTools" role="group" aria-label="本局选项" hidden>
+            <input id="chatFiles" type="file" multiple hidden>
+            <button type="button" id="chooseChatFiles" class="media-tool" aria-controls="chatAttachments"
+              title="添加文档、图片或其他文件，也可拖到输入框。最多 5 个，合计 12 MiB，格式以各站支持为准">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m21 11-9 9A6 6 0 0 1 3.5 11.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8.3-8.3"/></svg>
+              附件
+            </button>
+            <button type="button" id="stickerMode" class="media-tool" aria-pressed="false" aria-controls="stickerNote"
+              title="请双方用短句斗图，本地生成表情并随正文发给对方">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 13a9 9 0 1 0-7.5 7.5L20.5 13Z"/><path d="M13 20.5V16a3 3 0 0 1 3-3h4.5M8 9v1m6-1v1m-6 4q1.5 1.5 3 .8"/></svg>
+              斗图
+            </button>
           </div>
         </div>
+        <div id="chatAttachments" class="file-tray" hidden>
+          <div class="file-list" aria-live="polite"></div>
+          <div class="file-summary">
+            <span class="file-total"></span>
+            <select id="attachmentScope" aria-label="开局附件接收方">
+              <option value="starter">仅发起方</option>
+              <option value="both">双方各一次</option>
+            </select>
+            <span>只随首条消息发送，回复可能引用文件内容。</span>
+          </div>
+        </div>
+        <p id="stickerNote" class="sticker-note" role="status" hidden></p>
         <div class="composer-row">
           <textarea id="topicInput" rows="1" class="composer-input" aria-label="对话主题" placeholder="这一轮聊什么？" autocomplete="off"></textarea>
           <button class="btn btn--primary" id="startBtn">
@@ -202,6 +238,7 @@
             <details class="web-help">
               <summary>登录、验证与隐私</summary>
               <p>仅在 BFFD 打开的普通 Chrome 中加载扩展。三站共用此窗口和 .bffd-browser/ 登录资料，各自使用独立标签。请勿分享此目录。旧版 Gemini 登录资料仍保留在 .bffd-gemini/。</p>
+              <p>每轮会自动切到发言方的原标签，读回完整回答后再交给下一方。请在扩展管理页重新加载 BFFD，确认版本为 1.1.6 或更高，再连接一次。</p>
               <p>核对官网域名后手动登录或完成验证，保持窗口打开。扩展不接收密码或验证码。检查只确认页面是否可用，同时从 Cloudflare 下载一次测速样本。</p>
               <p>点击「开始对话」会清空两站新会话的草稿和待发附件。公开回复会转发给对方，开启记忆后会发送选中的事实。仅在获准时使用。运行中请勿编辑或切换会话。</p>
               <p>断开扩展或停止对话会释放本机连接，保留窗口和标签。下次连接无需重新安装。</p>
@@ -240,7 +277,7 @@
               </label>
             </div>
             <p id="searchInfo" class="block-desc">联网时请 Gemini 参考公开网页。勾选记忆后另开新对话发送你选中的摘录。候选题需要你选定并点击开始。</p>
-            <p id="reviewInfo" class="block-desc">开启后，每局正常结束时将主题和双方公开发言节选发给 Gemini 点评一次。请避免在对话中输入敏感信息。</p>
+            <p id="reviewInfo" class="block-desc">新开或继续对话时开启，正常结束后会将主题和双方公开发言节选发给 Gemini 点评一次。仅核对历史不会发送。请避免在对话中输入敏感信息。</p>
             <details class="web-help"><summary>登录遇到问题？</summary>
               <p>点「手动登录 Gemini」，在与双站共用的同一个普通 Chrome 窗口完成 Google 登录。保持标签打开，再点「检查 Gemini」。请勿向 BFFD 提供密码、验证码或 Cookie。遇到限制时请暂停。<a href="https://support.google.com/gemini/answer/13575153?hl=zh-Hans" rel="noopener noreferrer" target="_blank">可用地区 ↗</a></p>
               <p>首次使用如遇「是否关联应用」提示，请在 Gemini 标签页自行选择。出题和点评均不需要关联其他应用。处理后会继续等本次回复，请勿重复发送。</p>
@@ -371,7 +408,7 @@
                   <span class="toggle-text">自动收尾</span>
                 </label>
               </div>
-              <span class="field-hint" id="convergeHelp">双方连续建议结束时提前停止。有分歧可继续聊到上限。</span>
+              <span class="field-hint" id="convergeHelp">引导双方补充信息、核对共识。双方连续建议结束时提前停止，不设最低轮数。</span>
               <span class="field-hint" id="splitHint">关掉分屏会全屏轮流切 App</span>
             </div>
           </div>
@@ -539,6 +576,16 @@
     <button type="button" id="goGemini" class="muse-link">登录与设置 ↗</button>
   </div>
   <div id="cuePreview" class="cues" hidden></div>
+  <div id="topicFileTools" class="topic-files" hidden>
+    <input id="topicFiles" type="file" multiple hidden>
+    <button type="button" id="chooseTopicFiles" class="media-tool" aria-controls="topicAttachments">＋ 出题附件</button>
+    <span>只交给 Gemini 创作，不随选题转发。最多 5 个，共 12 MiB。</span>
+    <div id="topicAttachments" class="file-tray" hidden>
+      <div class="file-list" aria-live="polite"></div>
+      <span class="file-total"></span>
+    </div>
+    <span id="topicFileError" role="alert"></span>
+  </div>
   <p class="block-desc" id="topicDisclosure"></p>
   <div class="muse-actions">
     <button type="button" class="btn btn--primary" id="generateTopics">生成候选题</button>
