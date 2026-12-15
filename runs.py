@@ -29,6 +29,11 @@ def valid_sticker(data: bytes) -> bool:
     return data.startswith(_PNG_HEADER) and len(data) <= 1024 * 1024
 
 
+def stickers_enabled(record: dict) -> bool:
+    mode = record.get("stickers")
+    return mode is True or mode == "gemini"
+
+
 def save_sticker(record_id: str, slot: str, data: bytes) -> bool:
     """仅写入生成的 PNG。正文与状态仍在原会话 JSON，轮询无需传图片。"""
     if not RECORD_ID.fullmatch(record_id) or not STICKER_SLOT.fullmatch(slot) or not valid_sticker(data):
@@ -181,7 +186,9 @@ def refresh_display(record: dict, window) -> dict:
         raise ValueError("这条历史没有可用于核对的官网会话标识")
     messages = [dict(m) for m in record["messages"]]
     groups = {site:[m for m in messages if m["speaker"] == site] for site in threads}
-    texts = {site:[m["text"] for m in rows] for site, rows in groups.items()}
+    # 官网回答仍带有画面行。排版下标只保留到公开发言的末尾。
+    texts = {site:[m["text"] + ("\n" + m["sticker_scene"] if m.get("sticker_scene") else "")
+                   for m in rows] for site, rows in groups.items()}
     review = record.get("review", {})
     saved = checked_ids(record)
     verify = None
@@ -272,6 +279,10 @@ def resume_plan(record: dict | None) -> dict:
             for key, value in threads.items()):
         raise ValueError("原会话标识异常")
     plan = dict(topic=topic, starter=first, turns=turns, threads=threads)
+    if record.get("stickers") == "gemini":
+        scenes = {str(i): msg["sticker_scene"] for i, msg in enumerate(messages[1:]) if msg.get("sticker_scene")}
+        if scenes:
+            plan["scenes"] = scenes
     if ids := {site: value for site, value in checked_ids(record).items() if site in threads}:
         plan["threadIds"] = ids
     # 首轮尚未读回、补回后未转发、附件校验明确阻止发送时才允许单站核对。
@@ -285,8 +296,8 @@ def resume_plan(record: dict | None) -> dict:
             reply = messages[1]
             sticker = reply.get("sticker")
             recovered = reply.get("recovered") is True and sticker is None
-            blocked = (record.get("stickers") is True and isinstance(sticker, dict)
-                       and sticker.get("status") == "unsent")
+            blocked = (stickers_enabled(record) and isinstance(sticker, dict)
+                       and sticker.get("status") in ("unsent", "generating"))
             if not (recovered or blocked):
                 raise ValueError("首轮转发状态不明确，请核对双方原会话")
         plan["firstOnly"] = True
@@ -306,7 +317,7 @@ def resume_plan(record: dict | None) -> dict:
 
 def _verified_messages(record: dict, extra: str, threads: dict, suggests_end: bool) -> list[dict]:
     """官网核对只允许补一条，发言人由已验证的轮序确定，不接受前端传来的正文。"""
-    from convergence import contains_footer
+    from convergence import contains_footer, split_scene
 
     plan = resume_plan(record)
     first_only = plan.get("firstOnly")
@@ -333,7 +344,12 @@ def _verified_messages(record: dict, extra: str, threads: dict, suggests_end: bo
         if confirmed % 2:
             other = "deepseek" if other == "chatgpt" else "chatgpt"
         ts = old[-1].get("ts", "") if replacing else ""
-        messages.append(dict(speaker=other, text=extra, round=confirmed+1, recovered=True, ts=ts))
+        public, scene = split_scene(extra) if record.get("stickers") == "gemini" else (extra, "")
+        if not public.strip():
+            raise ValueError("缺少可核对的公开发言")
+        messages.append(dict(speaker=other, text=public, round=confirmed+1, recovered=True, ts=ts))
+        if scene:
+            messages[-1]["sticker_scene"] = scene
         if suggests_end is True and record.get("auto_converge") is True:
             messages[-1]["suggests_end"] = True
     return messages
@@ -565,7 +581,8 @@ def attach_frames(message: dict, frames: list | None) -> None:
 
 def add_message(run: dict | None, speaker: str, text: str, round_no: int, *,
                 suggests_end: bool = False, end_reason: str = "", sealed: bool = False,
-                sticker: dict | None = None, layout: list | None = None, frames: list | None = None) -> None:
+                sticker: dict | None = None, sticker_scene: str = "",
+                layout: list | None = None, frames: list | None = None) -> None:
     """追加一条发言。run 为 None 时直接跳过（录制没开起来）。"""
     if run is None or not text.strip():
         return
@@ -581,6 +598,8 @@ def add_message(run: dict | None, speaker: str, text: str, round_no: int, *,
         message["sealed"] = True
     if sticker:
         message["sticker"] = sticker
+    if sticker_scene:
+        message["sticker_scene"] = sticker_scene
     if text.startswith(message["text"]):
         attach_layout(message, layout, frames)
     run.pop("pending_prompt", None)
@@ -604,15 +623,34 @@ def sticker_blocked(run: dict) -> None:
     """只用于驱动明确未点击发送的转发。由调用方和失败状态一起写入。"""
     last = run["messages"][-1]
     last["sticker"]["status"] = "unsent"
-    if (len(run["messages"]) == 2 and last["round"] == 1 and run.get("mode") == "browser"
-            and run.get("stickers") is True and set(run.get("threads", {})) == {run["starter"]}):
+    _mark_peer_pending(run)
+
+
+def _mark_peer_pending(run: dict) -> None:
+    if (len(run["messages"]) == 2 and run["messages"][-1]["round"] == 1 and run.get("mode") == "browser"
+            and stickers_enabled(run) and set(run.get("threads", {})) == {run["starter"]}):
         run.pop("pending_prompt", None)
         run["peer_pending"] = True
+
+
+def set_sticker(run: dict, meta: dict) -> None:
+    """先记录正在生图的回复，转交对端前再把未发送状态改为待确认。"""
+    run["messages"][-1]["sticker"] = meta
+    if meta["status"] == "generating" and not run.get("end_reason"):
+        _mark_peer_pending(run)
+    else:
+        run.pop("peer_pending", None)
+    _write(run, strict=True)
 
 
 def finish(run: dict | None, status: str) -> None:
     if run is None:
         return
+    if (status in ("stopped", "failed") and run.get("stickers") == "gemini" and run.get("messages")
+            and run["messages"][-1].get("sticker", {}).get("status") == "generating"):
+        # 即使最后一轮正文已完成，也要让手动恢复能核对并结束本局。
+        run["end_reason"] = ""
+        _mark_peer_pending(run)
     run["status"] = status
     run["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _write(run)

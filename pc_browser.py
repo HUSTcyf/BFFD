@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -111,24 +112,31 @@ def setup_problem() -> str:
     return ""
 
 
-def open_login(site: str) -> subprocess.Popen:
-    if site == "gemini":
-        url = "https://gemini.google.com/app"
-    elif site in SITES:
-        url = SITES[site][1] + "/"
-    elif site == "extensions":
-        url = (ROOT / "browser/install.html").as_uri()
-    else:
+def open_login(site: str):
+    if site == "extensions":
+        return _launch((ROOT / "browser/install.html").as_uri())
+    if site != "gemini" and site not in SITES:
         raise ValueError("请选择要登录的官网")
-    return _launch(url)
+    # A direct Chrome URL launch would create a duplicate while disconnected.
+    with BrowserSession() as session:
+        session.login(site)
 
 
 def open_thread(window, site, thread_id):
-    url = thread_url(site, thread_id)
+    thread_url(site, thread_id)
     if window and window.active():
         window.request("viewThread", site=site, id=thread_id)
     else:
-        _launch(url)
+        with BrowserSession() as session:
+            session.connect()
+            session.request("viewThread", site=site, id=thread_id)
+
+
+def _visibility(event):
+    if event.get("emulated"):
+        return "模拟焦点·仍隐藏" if event.get("hidden") else "模拟焦点·可见"
+    state = "后台" if event.get("hidden") else "前台"
+    return state + ("·焦点模拟不可用" if event.get("emulated") is False else "")
 
 
 def _launch(url: str) -> subprocess.Popen:
@@ -140,7 +148,8 @@ def _launch(url: str) -> subprocess.Popen:
     try:
         child = subprocess.Popen(
             [chrome, f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
-             "--disable-background-mode", url],
+             "--disable-background-mode", "--disable-background-timer-throttling",
+             "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", url],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
@@ -223,7 +232,7 @@ class BrowserSession:
             raise BrowserError("请选择要打开的官网")
         self.request("login", site=site, budget=55)
 
-    def gemini(self, action: str, text: str = "", *, attachments=None) -> dict:
+    def gemini(self, action: str, text: str = "", *, attachments=None, log=None) -> dict:
         if action not in ("check", "ask"):
             raise BrowserError("Gemini 仅支持检查或提问")
         if (action == "ask") != bool(text.strip()):
@@ -232,8 +241,25 @@ class BrowserSession:
             raise BrowserError("只有 Gemini 提问可携带附件")
         timeout = config.get("gemini_timeout") if action == "ask" else 0
 
+        started = time.monotonic()
+        stages = {"clicked":"已点击发送，等待官网回显", "busy":"官网正在生成", "prompt":"等待完整提问回显",
+                  "response":"等待回答节点", "body":"等待正文", "actions":"等待完成信号",
+                  "settling":"生成已停止，核对正文稳定性", "answer":"已取得正文，复核中"}
+
         def progress(update):
-            self.awaiting_app_choice = update.get("appChoice") is True
+            if "appChoice" in update:
+                self.awaiting_app_choice = update["appChoice"] is True
+            stage = update.get("stage")
+            if log is None or stage not in stages:
+                return
+            parts = [f"  [Gemini] +{int(time.monotonic()-started)}秒"]
+            if "hidden" in update:
+                parts.append(_visibility(update))
+                parts.append({True:"检测到冻结", False:"未冻结"}.get(update.get("frozen"), "冻结状态未知"))
+                parts.append("提问已匹配" if update.get("echo") else "提问未匹配")
+            if update.get("followed"):
+                parts.append("已尝试唤醒原页布局")
+            log(" · ".join([*parts, stages[stage]]))
 
         try:
             return self.request("gemini", action=action, text=text, timeout=timeout, progress=progress,
@@ -352,7 +378,12 @@ class BrowserSession:
 
     def receive(self, src, dst, timeout, prompt, closing, remaining):
         site = src.name.lower()
+        started = time.monotonic()
         stages = {"previous":"仍显示上一条回答，等待本轮提问", "prompt":"等待本轮提问显示",
+                  "noThread":"等待官网分配会话地址", "noViewport":"未找到可安全滚动的聊天区域",
+                  "emptyList":"消息列表为空，已尝试滚到底部", "rebound":"重新定位原会话，已请求更新布局",
+                  "unmatchedRows":"已有页面内容，但未识别出对话行",
+                  "echoRetry":"提问回显暂未匹配，正在原页重新采样",
                   "window":"等待最新问答显示", "response":"已看到提问，等待回答",
                   "busy":"官网正在生成", "body":"等待回答正文", "alignment":"核对本轮提问",
                   "actions":"等待回答操作栏", "answer":"已检测到完成，确认正文稳定"}
@@ -364,9 +395,11 @@ class BrowserSession:
                     and event["stage"] in ("response", "actions", "answer")):
                 self.on_thread(site, event.get("thread"), event["threadId"])
             if detail := stages.get(event["stage"]):
-                hidden = " · 后台" if event.get("hidden") is True else ""
+                visibility = _visibility(event)
+                address = (" · 已有会话地址" if event.get("hasThread") is True else " · 等待会话地址") if "hasThread" in event else ""
+                elapsed = time.monotonic() - started
                 followed = "已定位到底部，" if event.get("followed") is True else ""
-                print(f"  [读回] {src.name}{hidden} · {followed}{detail}", flush=True)
+                print(f"  [读回] {src.name} · {visibility} · {elapsed:.1f}s{address} · {followed}{detail}", flush=True)
 
         reply = self.request("read", site=site, timeout=timeout, budget=timeout + 10,
                              reportStage=True, progress=progress)

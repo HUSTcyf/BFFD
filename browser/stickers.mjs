@@ -1,4 +1,4 @@
-// 一次性渲染进程。只允许三张随项目分发的底图，无外部插件、路径和网络资源。
+// 固定模板使用三张内置底图。智能斗图可从标准输入接收 PNG 字节。
 import {mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -11,14 +11,14 @@ export function validSticker(input) {
     typeof input.caption === 'string' && /^[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9，。！？…!?]{1,8}$/u.test(input.caption);
 }
 
-export async function renderer() {
+export async function renderer(previewBase) {
   const {getMeme} = await import('@memecrafters/meme-generator');
   const meme = getMeme('universal');
   const images = new Map();
   return request => {
     if (!validSticker(request)) return null;
     const {speaker,caption} = request;
-    if (!images.has(speaker)) images.set(speaker,
+    if (!images.has(speaker)) images.set(speaker,previewBase ||
       readFileSync(new URL('./stickers/' + bases[speaker] + '-base.png',import.meta.url)));
     const result = meme.generate([{name:'base',data:images.get(speaker)}],[caption],{
       position:{type:'String',field0:'bottom'},
@@ -33,9 +33,17 @@ export async function renderer() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  let input;
+  let input,base;
   try { input = JSON.parse(readFileSync(0,'utf8')); } catch {}
-  if (!validSticker(input)) {
+  const preview=process.argv[2]==='--preview';
+  if (preview && typeof input?.base==='string' && input.base.length<=32*1024*1024) {
+    const bytes=Buffer.from(input.base,'base64');
+    delete input.base;
+    if (bytes.length>=24 && bytes.subarray(0,16).toString('hex')==='89504e470d0a1a0a0000000d49484452' &&
+        [bytes.readUInt32BE(16),bytes.readUInt32BE(20)].every(edge=>edge>=384 && edge<=4096))
+      base=bytes;
+  }
+  if (!validSticker(input) || preview && !base) {
     process.exitCode = 2;
   } else {
     // 不读取用户已有的 meme 配置（可加载第三方动态库）。目录内仅有固定字体配置。
@@ -45,7 +53,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       writeFileSync(config,'[font]\nuse_local_fonts = false\n' +
         'default_font_families = ["Noto Sans SC","Microsoft YaHei","PingFang SC","Noto Sans CJK SC"]\n' +
         '[resource]\ndownload_fonts = false\n');
-      const render = await renderer();
+      const render = await renderer(base);
       const png = render(input);
       if (!png) throw Error();
       process.stdout.write(png);

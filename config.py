@@ -23,7 +23,7 @@ DEFAULTS: dict = {
     "auto_converge": True,
     "gemini_search": True,
     "gemini_review": False,
-    "gemini_timeout": 300,  # Gemini 每次生成，出题和点评共用，单位为秒。
+    "gemini_timeout": 300,  # Gemini 每次生成，出题、生图和点评共用，单位为秒。
     "wait_timeout": 180,
     # ---- 记忆 ----
     "top_k": 6,

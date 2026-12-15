@@ -341,7 +341,7 @@ test('同页其他会话、错误回显与多余消息不能作为回复', async
     document.querySelector('.ds-user-message').textContent = '等待停止';
     history.pushState({}, '', '/a/chat/s/other');
   });
-  assert.equal((await tab.evaluate({op: 'read'})).status, 'changed');
+  assert.equal((await tab.evaluate({op: 'read'})).status, 'threadChanged');
 });
 
 test('新旧版 ChatGPT 消息节点不重复计数，忽略思考和代码内复制，保留引用语境', async t => {
@@ -399,6 +399,55 @@ test('DeepSeek 先挂载空回复占位行时等待正文，不能误认用户�
     document.querySelector('section:last-child .ds-message').innerHTML = '<div class="ds-markdown">完整结论</div>';
   });
   assert.equal(await tab.read(3), '完整结论');
+});
+
+for (const event of ['scroll','resize']) {
+  test('DeepSeek 后台零消息通过 '+event+' 恢复并只读回原提问一次',async t=>{
+    const {tab,text}=await pendingDeepSeek(t,false);
+    await tab.page.evaluate(event=>{
+      const main=document.querySelector('main');
+      main.querySelector('section:last-child .ds-message').innerHTML='<div class="ds-markdown">完整答案</div>';
+      const rows=[...main.children];
+      main.style.cssText='height:100px;overflow-y:auto';
+      main.replaceChildren();
+      document.body.insertAdjacentHTML('beforeend','<aside><main style="height:30px;overflow:auto"><div style="height:300px"></div></main></aside>');
+      Object.defineProperty(document,'hidden',{value:true});
+      (event==='scroll' ? main : window).addEventListener(event,()=>main.replaceChildren(...rows),{once:true});
+      const now=Date.now;
+      window.advance=ms=>{Date.now=()=>now()+ms};
+    },event);
+    const sample=()=>tab.evaluate({op:'read'});
+    assert.equal((await sample()).reason,'prompt');
+    await tab.page.evaluate(()=>advance(3100));
+    assert.equal((await sample()).reason,'emptyList');
+    if (event==='resize') {
+      await tab.page.evaluate(()=>advance(8200));
+      assert.equal((await sample()).reason,'rebound');
+    }
+    assert.equal(await tab.read(3),'完整答案');
+    assert.equal(await tab.page.locator('aside main').evaluate(el=>el.scrollTop),0);
+    await assertSent(tab.page,text);
+  });
+}
+
+test('DeepSeek 空列表遇到草稿、异常正文或切换会话不误读',async t=>{
+  const {tab,text}=await pendingDeepSeek(t,false);
+  await tab.page.evaluate(()=>{
+    document.querySelector('main').innerHTML='<div class="ds-markdown">来源不明</div>';
+    document.querySelector('textarea').value='保留草稿';
+  });
+  const sample=()=>tab.evaluate({op:'read'});
+  assert.equal((await sample()).reason,'prompt');
+  await tab.page.evaluate(()=>{const now=Date.now; Date.now=()=>now()+3200});
+  assert.equal((await sample()).reason,'noViewport');
+  await tab.page.evaluate(()=>{
+    document.querySelector('textarea').value='';
+    const now=Date.now; Date.now=()=>now()+1800;
+  });
+  assert.equal((await sample()).reason,'unmatchedRows');
+  await tab.page.evaluate(()=>history.replaceState({},'','/a/chat/s/other'));
+  assert.equal((await sample()).status,'threadChanged');
+  await assertSent(tab.page,text);
 });
 
 async function pendingDeepSeek(t, existing=true) {
@@ -641,6 +690,8 @@ test('DeepSeek 提问离开后换成相同样式的另一条回答，不能沿�
 
 test('DeepSeek 重复提问先在完整顺序中确认，滚动后仅接受原节点且必须保留原文',async t=>{
   const tab=await open(t,'deepseek',true);
+  // This test controls the transition itself. A timer could replace the edited reply mid-assertion.
+  await tab.page.evaluate(()=>{window.holdReply=true;});
   await tab.send('先前对话');
   assert.equal((await tab.evaluate({op:'read'})).status,'busy');
   await tab.page.evaluate(()=>{
@@ -815,4 +866,104 @@ test('DeepSeek 和 ChatGPT 超时指出最后缺的信号，日志无正文且�
     });
     await assertSent(tab.page,'等待停止：保密测试题');
   }
+});
+
+test('ChatGPT 自动链接回显保留中文标点，下一轮沿用已核对的问答',async t=>{
+  const tab=await open(t,'chatgpt');
+  const topic='等待停止 [合集](https://example.org/list)，共23期';
+  const echo=String.raw`等待停止 [合集]\([https://example.org/list)，共23期](https://example.org/list\)，共23期)`;
+  await tab.send(topic);
+  await tab.page.locator('.whitespace-pre-wrap').evaluate((el,v)=>el.textContent=v,echo);
+  assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('article:last-child .markdown:not(details *)').textContent='正式答案';
+  });
+  assert.equal(await tab.read(3),'正式答案');
+  await tab.send('继续');
+  assert.match(await tab.read(4),/第2条完整回复/);
+  await assertSent(tab.page,topic,'继续');
+});
+
+test('ChatGPT 临时回显不符时原页复核，零宽字符、换行和全角数字按历史指纹比对',async t=>{
+  const tab=await open(t,'chatgpt');
+  const topic='等待停止 [合集](https://example.org/list)，共23期';
+  const echo=String.raw`等待停止 [合集]\([https://example.org/list)，共２３期](https://example.org/list\)，共２３期)`;
+  await tab.send(topic);
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('.whitespace-pre-wrap').textContent='等待停止 [合';
+    document.querySelector('article:last-child .markdown:not(details *)').textContent='完整回复';
+  });
+  const stages=[];
+  const reading=tab.read(7,undefined,event=>stages.push(event.stage));
+  await tab.page.waitForTimeout(850);
+  await tab.page.locator('.whitespace-pre-wrap').evaluate((el,v)=>el.textContent=v,
+    echo.replace('等待停止 ','等\u200b待\n停止\ufeff'));
+  assert.equal(await reading,'完整回复');
+  assert.ok(stages.includes('echoRetry'));
+  assert.equal(stages.at(-1),'answer');
+  await assertSent(tab.page,topic);
+});
+
+test('ChatGPT 不忽略链接目的地差异，回显诊断不带提问原文',async t=>{
+  const tab=await open(t,'chatgpt');
+  const topic='等待停止 https://example.org/a';
+  await tab.send(topic);
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('.whitespace-pre-wrap').textContent='等待停止 [https://example.org/a](https://example.org/b)';
+  });
+  const stages=[];
+  await assert.rejects(tab.read(8,undefined,event=>stages.push(event.stage)),
+    e=>/多次核对.*回显.*不会自动重发/.test(e.message) && !e.message.includes('example.org'));
+  assert.ok(stages.includes('echoRetry'));
+  await assertSent(tab.page,topic);
+});
+
+test('ChatGPT 同一消息 ID 重挂载可读回，更换回答 ID 立即停止',async t=>{
+  for(const replace of [false,true]){
+    const tab=await open(t,'chatgpt');
+    await tab.send('等待停止');
+    await tab.page.evaluate(()=>{
+      document.querySelector('[data-message-author-role=user]').dataset.messageId='u1';
+      document.querySelector('[data-message-author-role=assistant]').dataset.messageId='a1';
+    });
+    assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+    await tab.page.evaluate(change=>{
+      const answer=document.querySelector('[data-message-author-role=assistant]');
+      const copy=answer.cloneNode(true);
+      if(change) copy.dataset.messageId='a2';
+      else document.querySelector('article').remove();
+      copy.querySelector('.markdown:not(details *)').textContent='最终回复';
+      answer.replaceWith(copy);
+      document.querySelector('[data-testid="stop-button"]').hidden=true;
+    },replace);
+    if(replace) await assert.rejects(tab.read(3),/消息 ID/);
+    else assert.equal(await tab.read(3),'最终回复');
+    await assertSent(tab.page,'等待停止');
+  }
+});
+
+test('ChatGPT 已核对的一问一答按 ID 跟踪折叠后的重绘，不接受旧消息 ID',async t=>{
+  const tab=await open(t,'chatgpt');
+  await tab.send('等待停止 这是一段较长的提问');
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-message-author-role=user]').dataset.messageId='question';
+    document.querySelector('[data-message-author-role=assistant]').dataset.messageId='answer';
+  });
+  assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+  await tab.page.evaluate(()=>{
+    for(const row of document.querySelectorAll('article')) row.replaceWith(row.cloneNode(true));
+    document.querySelector('.whitespace-pre-wrap').textContent='等待停止…';
+    document.querySelector('article:last-child .markdown:not(details *)').textContent='第一条回答';
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+  });
+  assert.equal(await tab.read(3),'第一条回答');
+  await tab.send('等待停止 第二问');
+  await tab.page.evaluate(()=>{
+    document.querySelector('article:last-child [data-message-author-role=assistant]').dataset.messageId='answer';
+  });
+  await assert.rejects(tab.read(3),/消息 ID/);
+  await assertSent(tab.page,'等待停止 这是一段较长的提问','等待停止 第二问');
 });

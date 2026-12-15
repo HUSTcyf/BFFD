@@ -6,8 +6,8 @@ import {spawn,execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {chromium} from 'playwright-core';
-import {offline,catHome} from './offline.mjs';
-import {installChatGptPickers,installMockUploads,mountDeepSeekDraft} from './upload-fixture.mjs';
+import {offline,catHome,fakeGemini} from './offline.mjs';
+import {installChatGptPickers,installMockUploads,mockGeminiArt,mountDeepSeekDraft} from './upload-fixture.mjs';
 
 const executablePath = process.env.BFFD_EXTENSION_CHROME;
 const dir = fileURLToPath(new URL('../extension', import.meta.url));
@@ -47,7 +47,7 @@ async function connectedWindow(t) {
       events.push(result.progress);
       result=await next();
     }
-    assert.equal(result.ok,expectOk,result.error || op);
+    assert.equal(result.ok,expectOk,[result.error || op,...events.map(e=>e.stage)].join(' '));
     return result;
   }
   const sites=(await cmd('open')).sites;
@@ -65,7 +65,7 @@ async function connectedWindow(t) {
 test('真实扩展 · 自动轮次只切内部标签，最小化时能读到新问答，读不到也不弹出窗口或重发', {
   skip:!executablePath,timeout:30000,
 },async t=>{
-  const {tab,worker,cmd,active}=await connectedWindow(t);
+  const {tab,whale,worker,cmd,active}=await connectedWindow(t);
   const changeWindow=state=>worker.evaluate(async state=>{
     const {id}=await chrome.windows.getLastFocused();
     if (state) await chrome.windows.update(id,{state});
@@ -76,6 +76,9 @@ test('真实扩展 · 自动轮次只切内部标签，最小化时能读到新�
   await worker.evaluate(()=>{
     const update=chrome.windows.update.bind(chrome.windows);
     globalThis.focusAttempts=0;
+    globalThis.focusReleases=0;
+    const release=chrome.debugger.detach.bind(chrome.debugger);
+    chrome.debugger.detach=(...args)=>{globalThis.focusReleases++;return release(...args);};
     chrome.windows.update=(id,options,...args)=>{
       if (options.focused || options.state==='normal') globalThis.focusAttempts++;
       return update(id,options,...args);
@@ -83,11 +86,34 @@ test('真实扩展 · 自动轮次只切内部标签，最小化时能读到新�
   });
   assert.equal(await changeWindow('minimized'),'minimized');
   await cmd('send',{site,text:first});
-  assert.equal((await cmd('read',{site,timeout:6})).text,'第1条完整回复，来自ChatGPT');
+  await tab.evaluate(()=>{
+    const question=document.querySelector('.whitespace-pre-wrap');
+    const original=question.textContent;
+    question.textContent='暂时只展示半句';
+    setTimeout(()=>question.textContent=original.slice(0,2)+'\u200b\n'+original.slice(2),1800);
+  });
+  const echoStages=[];
+  assert.equal((await cmd('read',{site,timeout:7,reportStage:true},true,echoStages)).text,'第1条完整回复，来自ChatGPT');
+  assert.ok(echoStages.some(e=>e.stage==='echoRetry' && !e.threadId));
+  assert.ok(echoStages.every(e=>e.emulated && !e.hidden),JSON.stringify(echoStages));
+  assert.equal(await worker.evaluate(()=>globalThis.focusReleases),1);
+  assert.deepEqual(await tab.evaluate(()=>window.submitted),[first]);
   assert.equal(await active(),'chatgpt.com');
   assert.equal(await changeWindow(),'minimized');
   await cmd('send',{site:'deepseek',text:'后台标签接力'});
-  assert.equal((await cmd('read',{site:'deepseek',timeout:6})).text,'第1条完整回复，来自DeepSeek');
+  await whale.evaluate(()=>{
+    const main=document.querySelector('main');
+    const pair=[...main.children];
+    main.style.cssText='height:180px;overflow:auto';
+    main.replaceChildren();
+    main.addEventListener('scroll',()=>main.append(...pair),{once:true});
+  });
+  const stages=[];
+  assert.equal((await cmd('read',{site:'deepseek',timeout:10,reportStage:true},true,stages)).text,
+    '第1条完整回复，来自DeepSeek');
+  assert.ok(stages.some(e=>e.stage==='emptyList' && e.hasThread===true && !e.threadId));
+  assert.equal(stages.at(-1).stage,'answer');
+  assert.deepEqual(await whale.evaluate(()=>window.submitted),['后台标签接力']);
   assert.equal(await active(),'chat.deepseek.com');
   assert.equal(await changeWindow(),'minimized');
   await cmd('send',{site,text:second});
@@ -101,6 +127,7 @@ test('真实扩展 · 自动轮次只切内部标签，最小化时能读到新�
   assert.equal(await changeWindow(),'minimized');
   assert.equal(await active(),'chatgpt.com');
   assert.equal(await worker.evaluate(()=>globalThis.focusAttempts),0);
+  assert.equal(await worker.evaluate(()=>globalThis.focusReleases),3);
   assert.deepEqual(await tab.evaluate(()=>window.submitted),[first,second]);
 });
 
@@ -209,6 +236,59 @@ test('真实扩展 · ChatGPT 多入口只接收一次本地 PNG，正文与图�
   assert.deepEqual(await tab.evaluate(()=>window.pickerChanges),['image']);
   assert.deepEqual(await tab.evaluate(()=>window.uploads),[{busy:false,items:[{
     name:sticker.name,type:sticker.type,size:bytes.length,bytes:Array.from(bytes.subarray(0,16))}]}]);
+});
+
+test('真实扩展 · 智能斗图独立生图、配字和接力只用各自的标签和附件', {
+  skip:!executablePath,timeout:50000
+},async t=>{
+  const {ctx,tab,whale,cmd,active,worker}=await connectedWindow(t);
+  await ctx.route(catHome,r=>r.fulfill({contentType:'text/html; charset=utf-8',
+    body:fakeGemini+'<script>('+installMockUploads+')();('+mockGeminiArt+')()</script>'}));
+  await tab.evaluate(installMockUploads,'image-only');
+  await tab.evaluate(installChatGptPickers);
+  const topic='摸鱼被抓包';
+  await cmd('send',{site:'deepseek',text:topic});
+  const reply=await cmd('read',{site:'deepseek',timeout:6});
+  const action='鲸尾悄悄卷起半块饼干';
+  const file={name:'whale_full.png',type:'image/png',data:'iVBORw0KGgo='};
+  const progress=[];
+  // An extension-created tab's initial navigation precedes the offline route.
+  // Hold its creation response until Playwright has mounted the local fixture.
+  await worker.evaluate(home=>{
+    const create=chrome.tabs.create.bind(chrome.tabs);
+    const ready=new Promise(resolve=>{ globalThis.fixtureMounted=resolve; });
+    chrome.tabs.create=async options=>{
+      const page=await create(options);
+      if (options.url===home) await ready;
+      return page;
+    };
+  },catHome);
+  const added=ctx.waitForEvent('page');
+  const pending=cmd('gemini',{action:'sticker',text:action,attachments:[file],timeout:30},true,progress);
+  const gemini=await added;
+  await gemini.goto(catHome);
+  await worker.evaluate(()=>globalThis.fixtureMounted());
+  const result=await pending;
+  assert.equal(progress.filter(e=>e.stage==='submitting').length,1);
+  assert.equal(result.status,'image');
+  assert.equal(result.width,512);
+  assert.equal(await active(),'gemini.google.com');
+  assert.deepEqual(await gemini.evaluate(()=>window.submitted),[action]);
+  assert.deepEqual(await gemini.evaluate(()=>window.uploads[0].items.map(f=>f.name)),[file.name]);
+  const again=await cmd('gemini',{action:'sticker',text:'第二次配图',attachments:[file],timeout:30});
+  assert.equal(again.status,'image');
+  assert.equal(ctx.pages().length,3);
+  assert.deepEqual(await gemini.evaluate(()=>window.submitted),['第二次配图']);
+  const image=execFileSync(process.execPath,[fileURLToPath(new URL('../stickers.mjs',import.meta.url)),'--preview'],
+    {input:JSON.stringify({speaker:'deepseek',caption:'工作需要',base:result.png}),timeout:10000});
+  assert.equal(image.readUInt32BE(16),500);
+  const sticker={name:'bffd-deepseek-1.png',type:'image/png',data:image.toString('base64')};
+  assert.equal((await cmd('send',{site:'chatgpt',text:reply.text,attachments:[sticker]})).uploaded,1);
+  assert.match((await cmd('read',{site:'chatgpt',timeout:6})).text,/完整回复/);
+  assert.equal(await active(),'chatgpt.com');
+  assert.deepEqual(await tab.evaluate(()=>window.uploads[0].items.map(f=>f.name)),[sticker.name]);
+  assert.deepEqual(await tab.evaluate(()=>window.submitted),[reply.text]);
+  assert.deepEqual(await whale.evaluate(()=>window.submitted),[topic]);
 });
 
 test('真实扩展 · 第三轮恢复只核对原图，DeepSeek 识图占位结束后读回，下一轮正常切换', {
@@ -394,20 +474,19 @@ test('真实扩展 · 三站预检、文档与表情转发、原会话恢复、�
     sha256:createHash('sha256').update(large).digest('hex')}]}]);
   assert.equal(ctx.pages().length,3);
   // A same-URL reload of either tab invalidates the preflight before filling the peer.
-  // Preload mock homepages so their first navigation also goes through offline routing.
-  const second=await ctx.newPage(), other=await ctx.newPage();
-  await Promise.all([second.goto(home),other.goto('https://chat.deepseek.com/')]);
-  await other.locator('textarea').fill('要保留到开局的草稿');
-  assert.equal((await cmd('open')).sites.deepseek.status,'draft');
-  assert.equal(await other.locator('textarea').inputValue(),'要保留到开局的草稿');
   const nextSites=(await cmd('open',{newRun:true})).sites;
   assert.deepEqual([nextSites.chatgpt.status,nextSites.deepseek.status],['ready','ready']);
-  assert.equal(ctx.pages().length,5);
-  await second.reload();
+  assert.equal(ctx.pages().length,3);
+  assert.equal(tab.url(),home);
+  await whale.locator('textarea').fill('保留草稿');
+  assert.equal((await cmd('open',{newRun:true})).sites.deepseek.status,'draft');
+  assert.equal(await whale.locator('textarea').inputValue(),'保留草稿');
+  await whale.locator('textarea').fill('');
+  await cmd('open',{newRun:true});
+  await tab.reload();
   const failed=await cmd('send',{site:'deepseek',text:'页面变化后不得提交'},false);
   assert.match(failed.error,/刷新|已变化|关闭/);
-  assert.deepEqual(await other.evaluate(()=>[window.submitted,document.querySelector('textarea').value]),[[],'']);
-  assert.deepEqual(await tab.evaluate(()=>window.submitted),[topic,peer.text]);
+  assert.deepEqual(await whale.evaluate(()=>window.submitted),[]);
   proc.stdin.end();
   await new Promise(resolve=>proc.once('exit',resolve));
   assert.equal(tab.isClosed(),false);
@@ -466,4 +545,78 @@ test('真实扩展 · 首轮超时后只读补回，在后手新页继续第 2 �
   assert.deepEqual(await blank.evaluate(()=>window.submitted),[one.extra]);
   assert.equal(await tab.locator('#prompt-textarea').textContent(),'原草稿');
   for (const page of [tab,unrelated]) assert.deepEqual(await page.evaluate(()=>window.submitted),[]);
+});
+
+test('固定标签 · 清理只关闭空闲副本，保护草稿、生成中的页面及固定标签', {
+  skip:!executablePath,timeout:30000
+},async t=>{
+  const {ctx,tab,cmd,worker}=await connectedWindow(t);
+  const add=async id=>{
+    const page=await ctx.newPage();
+    await page.goto(home+'c/'+id);
+    return page;
+  };
+  const draft=await add('draft');
+  await draft.locator('#prompt-textarea').fill('待发');
+  const busy=await add('busy');
+  await busy.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button data-testid="stop-button">Stop</button>'));
+  const pinned=await add('pinned');
+  await worker.evaluate(async url=>{
+    const [tab]=await chrome.tabs.query({url});
+    await chrome.tabs.update(tab.id,{pinned:true});
+  },pinned.url());
+  const keeper=await add('keeper');
+  await keeper.bringToFront();
+  const {counts}=await cmd('tidy');
+  assert.deepEqual(counts.chatgpt,{before:5,closed:1,after:4});
+  assert.ok(tab.isClosed());
+  for (const page of [draft,busy,pinned,keeper]) assert.ok(!page.isClosed());
+  assert.equal(await draft.locator('#prompt-textarea').innerText(),'待发');
+  await busy.close();
+  await pinned.close();
+  await keeper.close();
+  assert.match((await cmd('open',{newRun:true},false)).error,/草稿/);
+  assert.equal(ctx.pages().length,2);
+  await draft.locator('#prompt-textarea').fill('');
+  await cmd('viewThread',{site:'chatgpt',id:'saved'});
+  await draft.waitForURL(home+'c/saved');
+  assert.equal(ctx.pages().length,2);
+});
+
+test('Gemini 后台点评 · 生成结束后无工具栏，稳定正文才可读回，停顿不能当完成', {
+  skip:!executablePath,timeout:35000,
+},async t=>{
+  const {ctx,worker,cmd,tab}=await connectedWindow(t);
+  const cat=await ctx.newPage();
+  await cat.goto(catHome);
+  await cat.evaluate(()=>{
+    const send=document.querySelector('.send-button');
+    send.addEventListener('click',()=>{
+      document.querySelector('message-actions').remove();
+      setTimeout(()=>document.querySelector('message-content .markdown').textContent='完整终稿，不能读回前面短暂停留的半截正文。',1900);
+    });
+  });
+  await tab.bringToFront();
+  await worker.evaluate(async ()=>{
+    const {id}=await chrome.windows.getLastFocused();
+    await chrome.windows.update(id,{state:'minimized'});
+  });
+  const events=[],text='担任特邀点评员';
+  const result=await cmd('gemini',{action:'ask',text,timeout:12},true,events);
+  assert.match(result.text,/完整终稿/);
+  assert.deepEqual(await cat.evaluate(()=>window.submitted),[text]);
+  assert.ok(events.some(e=>e.stage==='clicked'));
+  const hidden=await cat.evaluate(()=>document.hidden);
+  assert.ok(events.some(e=>e.stage==='settling' && e.echo && e.hidden===hidden && 'frozen' in e));
+  assert.equal(await worker.evaluate(async ()=>(await chrome.windows.getLastFocused()).state),'minimized');
+  await cat.route(catHome,route=>route.fulfill({contentType:'text/html; charset=utf-8',body:fakeGemini+'<script>('+function(){
+    document.querySelector('.send-button').onclick=()=>{
+      window.submitted.push(1);
+      document.querySelector('main').innerHTML='<user-query><div class="query-text">未完成</div></user-query>'+
+        '<model-response><message-content><div class="markdown">稳定的半截正文</div></message-content></model-response>';
+    };
+  }+')()</script>'}));
+  const failed=await cmd('gemini',{action:'ask',text:'未完成',timeout:6},false);
+  assert.match(failed.error,/完成操作栏/);
+  assert.deepEqual(await cat.evaluate(()=>window.submitted),[1]);
 });

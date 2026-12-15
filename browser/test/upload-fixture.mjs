@@ -1,4 +1,19 @@
 // Runs in an offline provider fixture only. Capture the bytes received by the page.
+export function mockGeminiArt() {
+  document.querySelector('.send-button').addEventListener('click',()=>{
+    const frame=document.createElement('generated-image');
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=512;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#5983db';
+    ctx.fillRect(0,0,512,512);
+    const img=new Image();
+    img.src=canvas.toDataURL();
+    frame.append(img);
+    document.querySelector('model-response').append(frame);
+  });
+}
+
 export async function mountDeepSeekDraft({text,data}) {
   const form=document.querySelector('form');
   const editor=form.querySelector('textarea');

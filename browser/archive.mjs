@@ -55,25 +55,20 @@ function align({body,layout,frames},text) {
 async function inspect(context,site,link,read) {
   const path=new URL(link).pathname;
   const open=context.pages().find(p=>p.site===site && threadURL(site,p.url())===link);
-  const {id}=open || await context.call({op:'create',site,path,active:false,archive:true});
+  const {id}=open || await context.ensurePage(site,path,false);
   const call=(op,args)=>context.call({op,id,site,...args});
-  let doc;
-  try {
-    const deadline=Date.now()+12000;
-    let info=await call('document');
-    while (info.loading && Date.now()<deadline) {
-      await wait(240);
-      info=await call('document');
-    }
-    doc=info.doc;
-    if (!doc || info.challenge || info.status>=400 || threadURL(site,info.url)!==link) return;
-    const result=await read(command=>call('archive',{path,doc,command}),
-      ()=>call('focus',{doc,foreground:false}));
-    const last=await call('document');
-    if (last.doc===doc && threadURL(site,last.url)===link) return result;
-  } finally {
-    if (!open && doc) await call('release',{doc}).catch(()=>{});
+  const deadline=Date.now()+12000;
+  let info=await call('document');
+  while (info.loading && Date.now()<deadline) {
+    await wait(240);
+    info=await call('document');
   }
+  const doc=info.doc;
+  if (!doc || info.challenge || info.status>=400 || threadURL(site,info.url)!==link) return;
+  const result=await read(command=>call('archive',{path,doc,command}),
+    ()=>call('focus',{doc,foreground:false}));
+  const last=await call('document');
+  if (last.doc===doc && threadURL(site,last.url)===link) return result;
 }
 
 async function readTurns(scan,texts,select) {

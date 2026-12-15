@@ -28,14 +28,19 @@ class Tab {
     return this.context.call({op,site:this.site,id:this.id,...args});
   }
   async document() {
-    const info=await this.call('document');
+    const info=await this.call('document',this.preview ? {preview:true} : {});
     if (info.url) this.link=info.url;
     this.doc=info.doc;
     return info;
   }
   async bringToFront(){
     if (this.justActivated) {this.justActivated=false;return;}
-    await this.call('focus',{doc:this.doc,foreground:this.context.login === true});
+    const emulate=this.context.automation;
+    const result=await this.call('focus',{doc:this.doc,foreground:this.context.login === true,emulate});
+    if (emulate) {
+      this.context.focused=true;
+      this.emulated=result.emulated===true;
+    }
   }
   async evaluateHandle(_fn,{path}) {
     if (!this.doc) {
@@ -84,11 +89,11 @@ class Window {
     this.open=new Map();
   }
   pages(){return [...this.open.values()];}
-  async refresh() {
+  async refresh(only) {
     const seen=new Set();
     for(const tab of await this.call({op:'list'})) {
       const site=Object.keys(sites).find(s=>tab.url.startsWith(sites[s].home+'/'));
-      if (!site) continue;
+      if (!site || only && site!==only) continue;
       const page=this.open.get(tab.id);
       if (page?.site===site) {
         page.link=tab.url;
@@ -100,19 +105,29 @@ class Window {
       seen.add(tab.id);
     }
     for (const [id,page] of this.open) {
-      if (seen.has(id)) continue;
+      if (seen.has(id) || only && page.site!==only) continue;
       page.closed=true;
       this.open.delete(id);
     }
   }
   async sitePage(site,link,usedPage) {
-    const matches=this.pages().filter(p=>p.site===site && (link ? p.url().replace(/\/$/,'')===link : atHome(site,p.url())));
+    const existing=this.pages().filter(p=>p.site===site);
+    if (this.login && existing.length===1) return existing[0];
+    const matches=existing.filter(p=>link ? p.url().replace(/\/$/,'')===link : atHome(site,p.url()));
     if (matches.length>1) throw new WebError(sites[site].title+' · 同一窗口中有多个候选标签，请只保留一个。');
     if (matches.length && matches[0]!==usedPage) return matches[0];
     const path=link ? new URL(link).pathname : site==='gemini' ? '/app' : '/';
-    const tab=await this.call({op:'create',site,path,active:this.login});
+    return this.ensurePage(site,path);
+  }
+  async ensurePage(site,path,active=this.login) {
+    const tab=await this.call({op:'ensure',site,path,active,select:this.ask===true && site==='gemini'});
+    if (tab.blocked) throw new WebError(sites[site].title+' · '+(tab.blocked==='multiple'
+      ? '同一窗口中有多个候选标签，请只保留一个。'
+      : '原标签有草稿、正在生成或尚未就绪，已保留原页。请先核对官网。'));
+    const old=this.open.get(tab.id);
+    if (old) old.closed=true;
     const page=new Tab(this,tab,site);
-    page.justActivated=this.login;
+    page.justActivated=active;
     this.open.set(page.id,page);
     return page;
   }
@@ -138,8 +153,23 @@ try {
       if (cmd.op==='connect') {write({ok:true});continue;}
       // Preserve document identities during send/read. Losing a document aborts the turn.
       context.login=cmd.op==='login';
-      if (!['stage','send','read'].includes(cmd.op)) await context.refresh();
-      write({ok:true,...await run(cmd)});
+      context.ask=cmd.op==='gemini' && cmd.action==='ask';
+      const freshImage=cmd.op==='gemini' && cmd.action==='sticker' && cmd.tabId===undefined;
+      if (!['stage','send','read'].includes(cmd.op)) await context.refresh(freshImage ? 'gemini' : undefined);
+      context.automation=['send','read'].includes(cmd.op) ||
+        cmd.op==='gemini' && ['ask','sticker'].includes(cmd.action);
+      let result;
+      try {
+        result=await run(cmd);
+      } finally {
+        // A send and the following read are one turn. Includes failure,
+        // timeout and image-only replies. Disconnect is covered by the extension.
+        if (context.focused && !(cmd.op==='send' && result)) {
+          context.focused=false;
+          await channel.call({op:'releaseFocus'}).catch(()=>{});
+        }
+      }
+      write({ok:true,...result});
     } catch(err) {
       write(failureReport(err,'扩展连接中断，请核对官网。不会自动重发。'));
       if(!run) break;

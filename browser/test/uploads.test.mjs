@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import {open,assertSent,contextFor} from './fixtures.mjs';
 import {workspace} from '../worker.mjs';
 import {checkFiles,failureReport} from '../driver.mjs';
-import {installChatGptPickers,installMockUploads} from './upload-fixture.mjs';
+import {bindGemini} from '../extension/gemini.mjs';
+import {installUploads} from '../extension/uploads.mjs';
+import {installChatGptPickers,installMockUploads,mockGeminiArt} from './upload-fixture.mjs';
 
 const pdf = {name:'题目 与答案.pdf',type:'application/pdf',data:'JVBERgAB/w=='};
 const bin = {name:'样本.dat',type:'application/octet-stream',data:'AAEC/w=='};
@@ -15,6 +17,95 @@ const png = {name:'bffd-deepseek-1.png',type:'image/png',data:'iVBORw0KGgo='};
 const sticker = caption=>({...png,data:execFileSync(process.execPath,
   [fileURLToPath(new URL('../stickers.mjs',import.meta.url))],
   {input:JSON.stringify({speaker:'deepseek',caption}),timeout:10000}).toString('base64')});
+
+test('Gemini 试图只读匹配的图片回复，拒绝原附件、其他提问、多图和对话文字中的模型名',async t=>{
+  const tab=await open(t,'gemini');
+  const {page}=tab;
+  await page.evaluate(installMockUploads);
+  assert.equal((await tab.evaluate({op:'probe',sticker:true})).status,'preview');
+  await tab.send(prompt,[png]);
+  await page.locator('.send-button[aria-label="发送消息"]').waitFor();
+  const capture=sticker=>page.evaluate(bindGemini,{home:tab.provider.home,path:'/app/abc123',
+    sticker:{text:prompt,...sticker}});
+  await page.evaluate(async()=>{
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=512;
+    const img=new Image();
+    img.src=canvas.toDataURL();
+    document.querySelector('user-query').append(img);
+    await img.decode();
+    document.querySelector('model-response .markdown').innerHTML='<span aria-label="Nano Banana 3">Nano Banana 3</span>';
+  });
+  assert.equal((await capture({})).reason,'noImage');
+  await page.evaluate(async()=>{
+    const frame=document.createElement('generated-image');
+    const img=document.querySelector('user-query img').cloneNode();
+    frame.append(img);
+    document.querySelector('model-response').append(frame);
+    document.querySelector('message-actions').remove();
+    await img.decode();
+  });
+  assert.equal((await capture({text:'其他'})).status,'changed');
+  assert.equal((await capture({})).reason,'decode');
+  await new Promise(resolve=>setTimeout(resolve,1250));
+  const ready=await capture({});
+  assert.equal(ready.status,'ready');
+  assert.equal(ready.model,undefined);
+  const result=await capture({capture:true,width:512,height:512});
+  assert.equal(result.status,'image');
+  assert.ok(result.png.startsWith('iVBOR'));
+  await page.evaluate(async()=>{
+    const frame=document.querySelector('generated-image');
+    const img=frame.firstChild.cloneNode();
+    frame.append(img);
+    await img.decode();
+  });
+  assert.equal((await capture({})).status,'multipleImages');
+  await assertSent(page,prompt);
+});
+
+test('智能斗图成功或报错均不打断接力，开局文件仍只交给指定后手',async t=>{
+  const ctx=await contextFor(t);
+  const events=[];
+  const run=workspace(ctx,({progress})=>events.push(progress.stage));
+  const id='20261215-100000-011101';
+  await run({op:'stage',id,sites:['chatgpt'],attachments:[pdf]});
+  await run({op:'open',newRun:true,uploadKey:id});
+  const pages=ctx.pages();
+  for (const page of pages) await page.evaluate(installMockUploads);
+  await run({op:'send',site:'deepseek',text:prompt});
+  await run({op:'read',site:'deepseek',timeout:8});
+  ctx.ensurePage=async(site,path)=>{
+    assert.equal(site,'gemini');
+    assert.equal(path,'/app');
+    const page=await ctx.newPage();
+    await page.goto('https://gemini.google.com/app');
+    await page.evaluate(installUploads);
+    await page.evaluate(installMockUploads);
+    await page.evaluate(mockGeminiArt);
+    page.id=77;
+    page.document=async()=>({doc:'img-doc',status:200});
+    page.call=(op,{command,path})=>{
+      assert.equal(op,'stickerResult');
+      return page.evaluate(bindGemini,{home:'https://gemini.google.com',path,sticker:command});
+    };
+    return page;
+  };
+  const image={op:'gemini',action:'sticker',text:'鳍耳贴低，鲸尾藏着饼干。',attachments:[png],timeout:30};
+  const result=await run(image);
+  assert.equal(result.status,'image');
+  assert.equal(events.filter(s=>s==='submitting').length,1);
+  const gemini=ctx.pages().at(-1);
+  await assertSent(gemini,image.text);
+  assert.deepEqual(await gemini.evaluate(()=>window.uploads[0].items.map(f=>f.name)),[png.name]);
+  await assert.rejects(run({...image,attachments:[pdf]}),/PNG/);
+  await run({op:'send',site:'chatgpt',text:'还没吃！',attachments:[png]});
+  await run({op:'read',site:'chatgpt',timeout:8});
+  const peer=pages.find(p=>p.url().includes('chatgpt.com'));
+  await assertSent(peer,'还没吃！');
+  assert.deepEqual(await peer.evaluate(()=>window.uploads[0].items.map(f=>f.name)),[pdf.name,png.name]);
+  assert.equal(ctx.pages().length,3);
+});
 
 test('DeepSeek 缩略图在 5 秒后才出现，等待解码与稳定，不重复投递',async t=>{
   const tab=await open(t,'deepseek');
@@ -499,4 +590,47 @@ test('不允许路径、链接、超量或损坏的二进制记录',async t=>{
   await assert.rejects(tab.send(prompt,Array(7).fill(pdf)),/附件/);
   await assertSent(tab.page);
   assert.equal(await tab.page.locator('textarea').inputValue(),'');
+});
+
+test('Gemini 生图草稿仅在原提问及附件像素一致时允许清理，不提交',async t=>{
+  const {page,provider}=await open(t,'gemini');
+  const text='请直接生成一张正方形的无字聊天梗图，只输出这一张图。测试动作';
+  const data=await page.evaluate(async text=>{
+    document.querySelector('.ql-editor').textContent=text;
+    const card=document.createElement('file-preview');
+    card.innerHTML='<img><button type="button" aria-label="移除文件">移除</button>';
+    document.querySelector('input-area-v2').append(card);
+    card.querySelector('button').onclick=()=>card.remove();
+    const img=card.querySelector('img');
+    img.src=document.createElement('canvas').toDataURL();
+    await img.decode();
+    return img.src.split(',')[1];
+  },text);
+  const file={name:'dragon_full.png',type:'image/png',data};
+  const check=(clear,edits={})=>page.evaluate(bindGemini,{home:provider.home,path:'/app',
+    cleanup:{text,file,clear,until:Date.now()+5000,...edits}});
+  assert.equal((await check(true,{text:text+'改动'})).status,'preserved');
+  assert.equal((await check(true,{file:{...file,data:png.data}})).status,'preserved');
+  assert.equal((await check(false)).status,'verified');
+  assert.equal(await page.locator('file-preview').count(),1);
+  assert.equal((await check(true)).status,'removed');
+  assert.equal(await page.locator('file-preview').count(),0);
+  assert.equal((await page.locator('.ql-editor').innerText()).trim(),'');
+  await assertSent(page);
+});
+
+test('Gemini 生图会话地址延迟时只用原绑定匹配图片',async t=>{
+  const tab=await open(t,'gemini');
+  await tab.page.evaluate(installMockUploads);
+  await tab.page.evaluate(mockGeminiArt);
+  await tab.page.evaluate(()=>{history.pushState=()=>{};});
+  await tab.send(prompt,[png]);
+  await tab.page.waitForTimeout(1000);
+  const probe=await tab.evaluate({op:'read',image:{}});
+  assert.equal(probe.reason,'decode');
+  await tab.page.waitForTimeout(1300);
+  const read=await tab.evaluate({op:'read',image:{capture:true,width:512,height:512}});
+  assert.equal(read.status,'image');
+  assert.equal(new URL(tab.page.url()).pathname,'/app');
+  await assertSent(tab.page,prompt);
 });

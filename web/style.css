@@ -895,6 +895,9 @@ code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-si
 .sticker a { display: block; border-radius: 14px; overflow: hidden; }
 .sticker img { display: block; width: 100%; height: auto; aspect-ratio: 1; color: var(--tx-2); }
 .sticker-caption { margin-top: 5px; font-size: 11px; color: var(--tx-3); }
+.sticker-scene { margin-top: 5px; max-width: 34em; font-size: 12px; line-height: 1.6; color: var(--tx-2); overflow-wrap: anywhere; }
+.sticker-scene summary { width: fit-content; cursor: pointer; color: var(--tx-3); }
+.sticker-scene summary:hover, .sticker-scene[open] summary { color: var(--tx-1); }
 .topic-modes {
   padding: 3px; border-radius: 11px; gap: 3px; background: #111621ed;
   border: 1px solid var(--line-strong); max-width: 100%;

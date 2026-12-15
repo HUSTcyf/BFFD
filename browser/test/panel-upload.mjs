@@ -31,13 +31,13 @@ try {
     name:'仅用于验收的材料.pdf',mimeType:'application/pdf',buffer:Buffer.from('JVBERgAB/w==','base64'),
   });
   await page.locator('#attachmentScope').selectOption('both');
-  await page.locator('#stickerMode').click();
+  await page.locator('#smartStickers').click();
   await page.locator('#startBtn').click();
   await page.locator('#stream .cat-review .sticker').waitFor({timeout:45000});
   assert.deepEqual(starts,[200]);
   assert.equal(await page.locator('#stream .sticker').count(),4);
   assert.ok(await page.locator('#chatAttachments').isHidden());
-  assert.equal(await page.locator('#stickerMode').getAttribute('aria-pressed'),'false');
+  assert.equal(await page.locator('#smartStickers').getAttribute('aria-pressed'),'false');
   await page.reload();
   const last = page.locator('.cat-review .sticker a');
   await last.waitFor({timeout:5000});

@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "BFFD · 普通 Chrome 连接",
-  "version": "1.1.18",
+  "version": "1.1.27",
   "description": "在本机 BFFD 连接的窗口里使用 ChatGPT、DeepSeek 和 Gemini。登录与验证由你手动完成。",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnLwYnM9lsvksVLFAVPyeuOzKcNtmPKp+/JGqqTo2+6tPKu3Iln5mbLbRWWJW+r+Jms05ZK48K+oPdiv3wgi7KqPYYALgfe4DzNG610ytDRFkX3Wfn30OFJ5U4DpmQUm5AZpHuGiQZN1j8MwUBF8ZPij8MHk6ASShiNEeySTVltFixSPbC9PRLShwaFP8rV+jGMoBuuPyfz5diZNLJuNsmWFF37pUqYg11z4iU8qT8QY9w8pOcA2wj2DmIIqjV16yb0w4JhBmtshLtMqulGyd4KpLD1nMYURJZrhhJzFjNQwbVz1fGhOXMAU7/0eLp7yvggCeMG642U7dKtqmkhzG5QIDAQAB",
-  "permissions": ["scripting"],
+  "permissions": ["scripting", "debugger"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "https://chatgpt.com/*",

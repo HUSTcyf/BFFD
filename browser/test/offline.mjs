@@ -104,7 +104,7 @@ function installMock() {
     msg('user', text);
     stop.hidden = false;
     const answer = msg('assistant', '不完整的流式文字');
-    if (text.startsWith('等待停止')) return;
+    if (window.holdReply || text.startsWith('等待停止')) return;
     const facts = '设定|周日,活动|观鸟活动在周日举行。\n事件|观鸟,九点|大家约好九点集合。';
     const marker = text.match(/〔建议结束-[DG]\w+〕/)?.[0];
     const last = text.match(/〔轮末记忆-[DG]\w+〕/)?.[0];

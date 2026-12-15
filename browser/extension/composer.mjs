@@ -1,5 +1,5 @@
 // Bound to one document in the extension's isolated world. No clipboard or delayed clicks.
-export function bindComposer({ site, home, path, prefix, binding, archive }) {
+export function bindComposer({ site, home, path, prefix, binding, archive, leaving }) {
   const gpt = site === 'chatgpt';
   const query = (selector, parent = document) => Array.from(parent.querySelectorAll(selector));
   const unique = items => items.length === 1 ? items[0] : null;
@@ -495,9 +495,35 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       (uploads?.inputs(area) || query('input[type=file]', area)).some(n => n.files.length);
   }
 
+  if (leaving) {
+    const box=textBox();
+    if (guard() || !box || box.readOnly || disabled(box)) return false;
+    if (draft(box).trim() || attachments(composer(box))) return false;
+    const last=messages().at(-1);
+    return !last || !byUser(last);
+  }
+
   function userText(row) {
     return plain(row.querySelector('.whitespace-pre-wrap,.ds-user-message,.ds-message-content') || row, false);
   }
+
+  // ChatGPT may escape the source Markdown and autolink the URL again,
+  // including adjacent punctuation. Only unwrap a duplicated destination.
+  // This is a comparison candidate, never a replacement for saved or sent text.
+  function restoredEcho(text) {
+    if (!gpt || !text.includes('[http')) return text;
+    const unescape = s => s.replace(/\\([()[\]])/g,'$1');
+    const restored=text.replace(/\[(https?:\/\/(?:\\.|[^\]\\\s])+)\]\((https?:\/\/(?:\\.|[^)\\\s])+)\)/g,
+      (whole,label,url)=>unescape(label)===unescape(url) ? label : whole);
+    return restored===text ? text : unescape(restored);
+  }
+  // Injected as a standalone function. Keep GPT prompt keys identical to
+  // resume.mjs normalize() and runs.expect_reply(), without changing any text.
+  const promptKeyFor = gpt
+    ? text => text.normalize('NFKC').replace(/[\s\u200b\ufeff]+/gu,'')
+    : comparable;
+  const promptMatches=(text,key)=>!!key && (promptKeyFor(text)===key ||
+    gpt && promptKeyFor(restoredEcho(text))===key);
 
   function answerText(nodes, layout, legacy=false) {
     let text = '';
@@ -514,11 +540,22 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
   // disappear at any time. The caller advances its own counter on success.
   let accepted, anchor, latestOnly = false;
   const rowKey = row => byUser(row) ? 'Q' + comparable(userText(row)) : 'A' + answerText(bodyNodes(row));
+  const messageId = row => row?.dataset.messageId ||
+    row?.dataset.chatgptSearchMessageIds?.split(/[\s,\[\]"]+/).find(Boolean);
   function sameReply(all) {
-    if (!anchor || all.at(-1) !== anchor.reply) return false;
-    const {user,reply,id,prompt} = anchor;
+    if (!anchor) return false;
+    // Both IDs were observed together only after matching the submitted prompt.
+    // A later render may collapse the prompt or replace both DOM elements.
+    const last=all.at(-1), prev=all.at(-2);
+    if (gpt && anchor.id && messageId(last)===anchor.id && !byUser(last)) {
+      if (all.length===1 && !anchor.user.isConnected) return true;
+      if (anchor.userId && prev && byUser(prev) && messageId(prev)===anchor.userId &&
+          all.length<=anchor.length) return true;
+    }
+    if (all.at(-1) !== anchor.reply) return false;
+    const {user,reply,id,prompt,userId} = anchor;
     return ((all.length === 1 && !user.isConnected) || (all.length === 2 && all[0] === user)) &&
-      reply.dataset.messageId === id && !byUser(reply) && rowKey(user) === prompt;
+      messageId(reply) === id && messageId(user)===userId && !byUser(reply) && rowKey(user) === prompt;
   }
   function uniqueTail(rows, expected) {
     const offset = expected.length - rows.length;
@@ -533,6 +570,7 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
   function messageCount(all = messages()) {
     if (!accepted) return latestOnly ? Math.min(all.length,2) : all.length;
     if (sameReply(all)) return rowKey(all.at(-1)) === accepted.keys[1] ? accepted.count : -1;
+    if (gpt && anchor?.id && messageId(all.at(-1))!==anchor.id) return -1;
     return all.length >= 2 && uniqueTail(all.slice(-2),accepted.keys) ? accepted.count : -1;
   }
 
@@ -597,8 +635,8 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
   // discard either end, so don't assume an absolute index in the DOM.
   function captureHistory(prompt, earlier) {
     const all = messages();
-    const key = comparable(prompt);
-    const matches = all.filter(row => byUser(row) && comparable(userText(row)) === key);
+    const key = promptKeyFor(prompt);
+    const matches = all.filter(row => byUser(row) && promptMatches(userText(row),key));
     if (matches.length > 1 || !key) return {status:'changed'};
     if (!matches.length) {
       if (earlier && all.length) {
@@ -646,6 +684,8 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       }
       if (!answer) return {status:'noAnswer'};
       const pair={prompt,answer};
+      const echo=restoredEcho(prompt);
+      if (echo!==prompt) pair.echo=echo;
       // Only for comparing a pre-1.1.16 saved turn, never for forwarding.
       if (reply.querySelector('math annotation')) {
         const legacy=answerText(bodyNodes(reply),undefined,true);
@@ -659,10 +699,10 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
   const waiting = reason => ({status:'waiting', reason});
   function locateTurn(all) {
     // A long response can push even its own question out of the virtual list.
-    // In that case only the exact assistant element verified earlier may stay.
-    if (sameReply(all)) return {reply:anchor.reply};
-    anchor = undefined;
+    // Keep the verified identity even across a temporary empty virtual list.
+    if (sameReply(all)) return {reply:all.at(-1)};
     if (!all.length) return waiting('prompt');
+    anchor = undefined;
     const {prior,previousRow,promptKey} = pending;
     const previousIndex = previousRow ? all.lastIndexOf(previousRow) : -1;
     if ((!prior.length && all.length>2) || (previousIndex>=0 && all.length-previousIndex>3))
@@ -673,32 +713,92 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       return waiting('previous');
     // The submitted question must be last, or immediately followed by
     // the latest answer. Never search back to an older matching reply.
-    const matches = row => row && byUser(row) && rowKey(row)===promptKey;
+    const matches = row => row && byUser(row) && promptMatches(userText(row),promptKey);
     const index = matches(penultimate) ? all.length-2 : matches(last) ? all.length-1 : -1;
-    if (index<0) return prior.length && previousIndex<0 ? waiting('window') : {status:'changed'};
+    if (index<0) return prior.length && previousIndex<0 ? waiting('window') :
+      {status:gpt ? 'echoMismatch' : 'changed'};
     if (previousIndex>=0 && index!==previousIndex+1) return {status:'extraMessages'};
-    if (index && (!prior.length || rowKey(all[index-1])!==prior.at(-1))) return {status:'changed'};
-    if (!index && prior.at(-2)===promptKey) return waiting('window');
+    if (index && (!prior.length || rowKey(all[index-1])!==prior.at(-1)))
+      return {status:gpt ? 'previousMismatch' : 'changed'};
+    if (!index && prior.at(-2)?.startsWith('Q') && promptMatches(prior.at(-2).slice(1),promptKey)) return waiting('window');
     const user=all[index], reply=all[index+1];
+    const userId=messageId(user);
+    if (gpt && pending.userId && !userId) return waiting('alignment');
+    if (gpt && userId) {
+      if ((pending.userId && pending.userId!==userId) || pending.priorIds.has(userId)) return {status:'messageChanged'};
+      pending.userId=userId;
+    }
     if (!reply) return waiting('response');
     if (byUser(reply)) {
-      if (gpt || explicitUser(reply)) return {status:'changed'};
+      if (gpt) return {status:'roleMismatch'};
+      if (explicitUser(reply)) return {status:'changed'};
       // An untyped DeepSeek row may contain a temporary image-analysis label.
       // It cannot establish the identity of an answer, even if it has text.
       return reply.querySelector('[role="alert"],[data-testid="error-message"]') ? {status:'error'} : waiting('body');
     }
-    anchor = {user,reply,id:reply.dataset.messageId,prompt:promptKey};
+    const id=messageId(reply);
+    if (gpt && pending.replyId && !id) return waiting('alignment');
+    if (gpt && id) {
+      if ((pending.replyId && pending.replyId!==id) || pending.priorIds.has(id) || id===userId)
+        return {status:'messageChanged'};
+      pending.replyId=id;
+    }
+    anchor = {user,reply,id,userId,length:all.length,prompt:rowKey(user)};
     return {reply};
+  }
+
+  // A hidden DeepSeek virtual list can have no mounted rows, even on the
+  // first turn. Reacquire the editor and viewport in this pinned document.
+  // Never navigate or reconstruct a cursor from the number of visible rows.
+  function emptyList() {
+    const now=Date.now();
+    pending.emptySince ??= now;
+    const elapsed=now-pending.emptySince;
+    if (elapsed<3000) return waiting('prompt');
+    if (current==='/') return waiting('noThread');
+    if (now < pending.nextProbe) return waiting(pending.emptyStage);
+    pending.nextProbe=now+1500;
+    const box=textBox();
+    const stage=reason=>{
+      pending.emptyStage=reason;
+      return waiting(reason);
+    };
+    if (!box || draft(box).trim() || attachments(composer(box))) return stage('noViewport');
+    const excluded='nav,aside,form,dialog,pre,code,textarea,[contenteditable=true],'+hidden;
+    const eligible=el=>!el.closest(excluded) && !el.contains(box) && el.clientHeight>0;
+    const candidates=query('main,[role=main],main *,[role=main] *,.ds-scroll-area,[class*="virtual-list"]')
+      .filter(el=>eligible(el) && /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY) && visible(el));
+    const area=unique(candidates.filter(el=>el.scrollHeight>el.clientHeight+2)) ||
+      unique(candidates) || (!candidates.length && unique(find('main,[role=main]').filter(eligible)));
+    if (elapsed>=8000 && !pending.rebound) {
+      // Drop detached editor references, retain the exact submitted prompt,
+      // prior rows and verified answer identity across the new binding.
+      pending={...pending,box,button:null,arrows:[],rebound:true};
+      window.dispatchEvent(new Event('resize'));
+      return stage('rebound');
+    }
+    if (find(rows).length || find(markdown).some(el=>!el.closest(excluded))) return stage('unmatchedRows');
+    if (!area) return stage('noViewport');
+    if ((pending.emptyMoves || 0)<5) {
+      pending.emptyMoves=(pending.emptyMoves || 0)+1;
+      const end=getComputedStyle(area).flexDirection==='column-reverse' ? 0 : area.scrollHeight;
+      area.scrollTo({top:end,behavior:'instant'});
+      // An empty list is already at its end, so no native event fires.
+      area.dispatchEvent(new Event('scroll'));
+    }
+    return stage('emptyList');
   }
 
   function read() {
     if (!pending?.sent) return {status: 'changed'};
     accepted = undefined;
     const status = guard(true);
-    if (status && status !== 'busy') return {status};
+    if (status && status !== 'busy') return {status:status==='changed' ? 'threadChanged' : status};
     // Pin the echoed question and adjacent reply while they are still mounted.
     // During generation we never return a partial answer.
     const all = messages();
+    if (!gpt && !status && !all.length) return emptyList();
+    pending.emptySince=undefined;
     const turn = locateTurn(all);
     const follow = reason => {
       const box=textBox();
@@ -710,14 +810,14 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       const progress=follow(turn.reason);
       if (!status || turn.reason==='previous') return progress;
     }
-    if (status && turn.status !== 'extraMessages') return {status};
+    if (status && turn.status !== 'extraMessages' && turn.status !== 'messageChanged') return {status};
     if (turn.status) return turn;
     const latest=copyLatest(turn.reply,true);
     if (latest.status==='noActions') return follow('actions');
     if (latest.status==='noAnswer') return follow('body');
     if (latest.status!=='answer') return latest;
     const {text}=latest;
-    accepted = {keys:[pending.promptKey,'A'+text],count:lastCount+2};
+    accepted = {keys:[anchor.prompt,'A'+text],count:lastCount+2};
     return {...latest, count: lastCount + 2};
   }
 
@@ -782,11 +882,14 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       // locally. Never return text from other open chats to the worker.
       const first = messages()[0];
       if (!first || !byUser(first)) return {status:'different'};
-      const prompt = comparable(userText(first));
-      const prefix = comparable('【本轮主题】' + request.topic + '\n\n【本次对话约定】');
-      const suffix = comparable('【对方发言】\n' + request.reply);
-      const matches = prompt.startsWith(prefix) && prompt.endsWith(suffix) &&
-        prompt.slice(prefix.length, -suffix.length).includes(request.marker);
+      const prompt = userText(first);
+      const prefix = promptKeyFor('【本轮主题】' + request.topic + '\n\n【本次对话约定】');
+      const suffix = promptKeyFor('【对方发言】\n' + request.reply);
+      const matches = [prompt,restoredEcho(prompt)].some(value=>{
+        const text=promptKeyFor(value);
+        return text.startsWith(prefix) && text.endsWith(suffix) &&
+          text.slice(prefix.length, -suffix.length).includes(promptKeyFor(request.marker));
+      });
       return {status:matches ? 'matched' : 'different'};
     }
     const box = textBox();
@@ -820,31 +923,6 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
       pending={text:initial,box,upload,sent:false,arrows,hold};
       return {status:'filled'};
     }
-    if (request.op === 'clearHome') {
-      // Only a fresh provider home. Never edit an existing conversation,
-      // a page with a pending submission or anything outside the composer.
-      if (path !== '/' || current !== '/' || count || pending ||
-          !Number.isFinite(request.until) || Date.now() > request.until) return {status:'changed'};
-      if (!initial && !hasFiles) return {status:'ready',count:0};
-      if (uploads?.looseImages(uploads.previewArea(area)).length && !find(removeFile,area).length)
-        return {status:'draft',kind:initial?'both':'file'};
-      if (initial) setDraft(box,'');
-      if (hasFiles) {
-        for (const file of query('input[type=file]',area)) {
-          if (!file.files.length) continue;
-          file.value = '';
-          file.dispatchEvent(new Event('change',{bubbles:true}));
-        }
-        for (const button of find(removeFile,area)) {
-          if (!button.isConnected || disabled(button) || !button.matches(controls) ||
-              button.type === 'submit' || button.closest('a,[role="link"]')) continue;
-          if (guard() || box !== textBox() || messages().length) return {status:'changed'};
-          button.click();
-        }
-      }
-      return {status:'cleared'};
-    }
-
     if (pending?.hold) {
       if (!['probe','history','resumePngDraft'].includes(request.op) || pending.box!==box ||
           lastCount!==count || initial!==pending.text) return {status:'changed'};
@@ -947,8 +1025,9 @@ export function bindComposer({ site, home, path, prefix, binding, archive }) {
         Date.now() > request.until) return {status: 'changed'};
     const previous = messages().slice(-2);
     pending.previousRow=previous.at(-1);
+    if (gpt) pending.priorIds=new Set(messages().map(messageId).filter(Boolean));
     pending.prior=accepted?.keys || previous.map(rowKey);
-    pending.promptKey='Q'+comparable(pending.text);
+    pending.promptKey=promptKeyFor(pending.text);
     accepted = undefined;
     latestOnly = false;
     anchor = undefined;

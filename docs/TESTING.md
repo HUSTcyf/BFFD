@@ -31,6 +31,8 @@ Remove-Item Env:BFFD_CHROME_TESTS
 
 `build:markdown` 会在 `web/vendor/` 重建静态资源。没有升级依赖时，重建不应产生差异。表情测试会打印本次专用的临时目录，核对完图片后可以清理该目录。测试不需要删除 `runs/` 或 `runs/.before-resume/`。
 
+建议等 Node 测试退出再运行 Python 浏览器联调。机器负载高时，可在项目根目录执行 `node --test --test-concurrency=1 "browser/test/*.test.mjs"`，让浏览器测试按文件串行运行。
+
 Chrome 位于自定义目录时用 `BFFD_CHROME` 指定程序的完整路径。普通回归默认跳过通过命令行加载扩展的用例。要验证真实扩展，另备支持加载未打包扩展的 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)。将示例路径改为测试浏览器路径。
 
 ```powershell
@@ -81,18 +83,26 @@ python -B -m unittest tests.test_browser.BrowserTests.test_pinned_relay_losing_c
 |---|---|
 | 配置、任务互斥、日志、预检、历史删除 | [test_browser.py](../tests/test_browser.py)、[test_regressions.py](../tests/test_regressions.py) |
 | 斗图、生成接口、角色底图、末轮、失败降级、点评、历史清理 | [test_stickers.py](../tests/test_stickers.py)、[stickers.test.mjs](../browser/test/stickers.test.mjs) |
+| 智能斗图、原文与画面分离、跨站附件隔离、中断复用 | [test_stickers.py](../tests/test_stickers.py)、[uploads.test.mjs](../browser/test/uploads.test.mjs)、[resume.test.mjs](../browser/test/resume.test.mjs)、[extension.test.mjs](../browser/test/extension.test.mjs) |
 | 多文件、12 MiB 边界、拖放、混合缩略图、接收范围、防止漏发与重发 | [uploads.test.mjs](../browser/test/uploads.test.mjs)、[离线三轮对话与恢复](../tests/test_offline_chrome.py) |
 | 收尾标记、记忆、手机复制和长文定位 | [test_convergence.py](../tests/test_convergence.py)、[test_regressions.py](../tests/test_regressions.py) |
 | 原会话同步、补回末轮、只在下一方续聊 | [test_resume.py](../tests/test_resume.py)、[resume.test.mjs](../browser/test/resume.test.mjs) |
 | 双站消息识别、临时地址、长文、按钮与重复提交 | [chat.test.mjs](../browser/test/chat.test.mjs) |
 | 按官网 ID 复查、旧排版映射、公式与来源、原文切换 | [extension.test.mjs](../browser/test/extension.test.mjs)、[ui.test.mjs](../browser/test/ui.test.mjs)、[test_browser.py](../tests/test_browser.py) |
-| 检查只读、开局清空、验证页、Gemini 完成信号与超时诊断 | [connection.test.mjs](../browser/test/connection.test.mjs) |
+| 检查和开局保护草稿、验证页、Gemini 完成信号与超时诊断 | [connection.test.mjs](../browser/test/connection.test.mjs) |
 | 配对授权、断线、重复首页、长文转发与三站复用 | [channel.test.mjs](../browser/test/channel.test.mjs)、[extension.test.mjs](../browser/test/extension.test.mjs) |
 | 选题、记忆摘录筛选、独立交卷、长数字和表格的点评回归 | [test_gemini.py](../tests/test_gemini.py)、[test_game.py](../tests/test_game.py) |
 | 两种草稿、断线重连、手动登录、测速、重置、历史操作和自适应 | [ui.test.mjs](../browser/test/ui.test.mjs) |
 | 真实子进程、管道、工作窗口和临时资料目录 | [test_offline_chrome.py](../tests/test_offline_chrome.py) |
 
 控制台布局用例包括 1920 × 1080、1366 × 768、1024 × 600、844 × 390、390 × 844 和 320 × 568。修改 CSS 后，检查题框、开始按钮、候选列表与关闭入口都能触达。
+
+### 最小化与生图回退
+
+1. 在隔离扩展测试中检查自动收发期间的焦点模拟。读取完成和超时后都要解除，手动登录不模拟。
+2. 模拟 Gemini 尚未分配会话地址、仅返回图片、图片延迟加载、草稿归属未知的情况。只允许提问匹配的单图进入本地配字，禁止重复提交或清除未知草稿。
+3. 中途停止后核对同一轮，复用已存图片。重置窗口后验证原题回填、刷新保留以及删除失败时的记录保护。
+4. 真实网站验收另行授权。可先用已绑定的原页测试最小化读回。此项只证明能读出已有回答，不能代替从提问到生成结束的整局测试。
 
 ## PC 官网实测
 
@@ -106,7 +116,7 @@ python -B -m unittest tests.test_browser.BrowserTests.test_pinned_relay_losing_c
 | 空闲和断开 | 不向官网发指令至少 2 分钟，期间观察连接状态。再次检查应继续使用同一个窗口、原有标签和连接进程。点断开后官网标签仍在，重连不会发送消息 |
 | 多个首页 | 双站检查通过后在同一窗口再开一个 ChatGPT 首页。尝试开局时应提示多个候选，所有草稿保持不变 |
 | 等待设置 | 用缺少 `gemini_timeout` 的旧配置启动，Gemini 应显示 300 秒。改为 450 秒后刷新，双站原设置不变。仅对隔离模拟页测试超时和不重发 |
-| 新局 | 在双方新页使用可丢弃的草稿。点击开始，只有本次题目和约定进入首发。旧对话或原有历史不被改写 |
+| 新局 | 先保留一份可丢弃的官网草稿，确认开局被拦截且草稿未变。手动清空后再开局，核对两站各复用一个标签，原会话仍可从官网历史打开 |
 | 轮次与收尾 | 分别选择两位发起方。关自动收尾验证固定轮数，再打开并观察连续两票。检查不同轮数上限下的提示，确认要求双方补充信息、复核共识，不设最低轮数。第二票后没有下一次转发或追加总结 |
 | 全文核对 | 使用多段长文，比较官网最终正文、本地发言人与对端收到的公开部分。思考区、控制标记、总结不进入公开气泡 |
 | 斗图与附件 | 在获授权的测试环境使用无敏感内容的图片和文档。核对接收站、文件内容与每站首次消息，确认末轮和点评不会新增消息。须另外用正文和文件名未透露的图中细节验证模型确实读到图片 |
@@ -114,7 +124,7 @@ python -B -m unittest tests.test_browser.BrowserTests.test_pinned_relay_losing_c
 | 恢复后自动点评 | 切换点评开关后核对继续提示。仅核对不点评，旧页面开关不符时拒绝继续。开启后分别验证恢复续聊达到上限和补回第二票直接收尾，均应只有一条点评。关闭、失败、手动停止和刷新后不发点评请求 |
 | 首轮读回超时 | 本地仅有题目时从发起方原页补回一条公开回复。多标签用原会话链接消歧，核对不发消息。确认后从另一方空白页继续，原题只向发起方提交一次。另测草稿、首轮改写、再次超时和上限为 1 的情形 |
 | Gemini | 先检查连接。选虚构摘录生成一次，点选、修改、回车均不启动双站。开启点评，正常结束后只出现一次短评 |
-| 窗口与删除 | 验证新建保留草稿、重置清空两种草稿、取消删除不改文件。用两条同题测试记录验证删除只作用于确认的 ID |
+| 窗口与删除 | 验证新建保留草稿、重置确认后回填完整原题、刷新保留修改、手动开局释放回填题、取消或版本冲突不改记录。用两条同题测试记录验证删除只作用于确认的 ID |
 
 若出现官网验证、限流、登录失败或提交结果不明，先停止并人工核对。不要通过连续重发排查。
 
@@ -135,6 +145,8 @@ python test_scroll_deepseek.py --current
 
 | 时间与范围 | 观察结果 |
 |---|---|
+| 2026-12-16 · 1.1.27 离线回归 | Python 全量 194 项通过。Node 首轮 233 项通过、4 项失败、12 项超时取消。固定重复提问测试的模拟回复时序，分组复测后 249 项均通过。真实扩展由隔离的 Edge Chromium 加载，三站使用模拟页面。两种先手各接力 10 轮，额外验证空闲 36 秒后的连接。 |
+| 2026-12-16 · 1.1.26 最小化只读验收 | 专用 Chrome 保持最小化，模拟焦点后读回 DeepSeek 第 8 轮和 ChatGPT 第 7 轮，Gemini 点评与本地一致。解除后页面恢复隐藏。此次只核对已有回答，未发起新对话。 |
 | 2026-12-15 · 1.1.18 发布前离线回归 | 从 Git 暂存区导出干净副本。Windows x64、Python 3.11.9、Node.js 24.11.1、Chrome for Testing 160.0.8195.19。Python 185 项、Node 228 项通过，无跳过。含真实扩展配模拟站点，两种先手各接力 10 轮，并覆盖提交回执丢失、来源加载期间改写正文、旧记录空白差异和延迟加载卡片。31 个静态资源及许可证重新构建后逐字节一致。只安装运行依赖的副本完成 90 次本地表情合成和 6 组编码校验。 |
 | 2026-12-15 · 扩展 1.1.18 来源和旧排版 | 在已关联的 7 局中只读核对 22 条回答，3 条更新排版。恢复了 5 个公式和 10 处引用，指向 6 个不同地址。同一编号在不同轮次可以指向不同来源。再次核对后文件哈希未变。390 像素和桌面宽度下验证悬停、键盘聚焦和原文切换。点击仅通过离线拦截的模拟地址验证。 |
 | 2026-12-14 · Gemini 数学对话点评 | 10 轮对话含长整数和表格。隔离副本连续触发两次只请求一次。经授权在官网补发一次，原题和各轮正文未变，控制台显示短评及 500 × 500 表情。另验证最新问答同时匹配新旧两轮时停止恢复。Python 180 项、Node 211 项通过，无跳过 |

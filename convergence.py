@@ -41,8 +41,44 @@ def _inside_fence(text: str) -> bool:
     return bool(fence)
 
 
-STICKER_RULE = ("在正文结束后另起一行写一个贴合语境的表情，例如【表情：开动啦】。"
-                "使用 1 到 8 个汉字，不加引号、代码框或链接。由本地程序配图，不需要自己画图。")
+_OPTIONAL = ("表情可选，请根据上下文自行决定。大多数时候只写正文，普通讲解、推导和列举时省略。"
+             "遇到反转、调侃或明显的情绪变化，确实能增添趣味时才偶尔用一个。"
+             "避免连续配图、重复同一个梗或跟着对方机械斗图。")
+STICKER_RULE = (_OPTIONAL + "需要时在正文结束后另起一行写【表情：短句】，短句用 1 到 8 个汉字，"
+                "不加引号、代码框或链接。由本地程序配图，不用时整行省略。")
+_REACTION = {
+    "chatgpt": "白龙姐姐，博学、温柔又好面子的前辈，神态矜持，龙翼会暴露真实情绪",
+    "deepseek": "鲸鱼妹妹，机灵、爱摸鱼又嘴硬，鳍耳、脸颊或鲸尾会暴露小心思",
+}
+
+
+def _smart_sticker_rule(speaker: str) -> str:
+    return ("本轮你是" + _REACTION[speaker] + "。只说你自己的话，不代写对方的台词或反应。"
+            + _OPTIONAL + "想配图时，正文后空一行，依次单独写两行【表情：短句】和【画面：动作描述】，"
+            "不配图时两行都省略。短句用1到8个汉字。画面只画你自己。"
+            "用60到120字写一个定格瞬间，写明本轮特有道具的名称、形状和位置，写清眉眼、嘴角、手势与真实情绪的反差。"
+            "如果换个话题也能用，补一个本轮独有的动作细节。画面会交给画师，勿复述原文、记忆或文件，"
+            "不要链接、画中文字、分镜或代码框。画面行后停笔，只可再附约定的收尾或记忆标记。")
+
+
+def split_scene(text: str) -> tuple[str, str]:
+    """智能斗图专用。保留官网原尾行用于核对，转发和点评只读前面的公开发言。"""
+    match = re.search(r"(?m)^【表情[：:][^】\r\n]*】(?=\s*【画面[：:])", text)
+    if match:
+        cut = match.end()
+    else:
+        # 没有独立的短句时也不转发孤立的末尾画面行，但不把正文中的示例当成指令。
+        match = re.search(r"(?:^|\n)[ \t]*【画面[：:][^\r\n]*】\s*\Z", text)
+        if not match:
+            return text, ""
+        cut = match.start()
+    body = text[:cut].rstrip()
+    if _inside_fence(body):
+        return text, ""
+    tail = text[cut:].strip()
+    if contains_footer(tail):
+        return "", ""
+    return body, tail
 
 
 @dataclass(frozen=True)
@@ -51,6 +87,7 @@ class Decision:
     suggests_end: bool = False
     converged: bool = False
     summary: str = ""
+    scene: str = ""
 
 
 @dataclass
@@ -60,7 +97,7 @@ class Convergence:
     # 每次运行、每一方的标记均不同，转述对方的话和历史标记都不计票。
     token: str = field(default_factory=lambda: secrets.token_hex(2).upper())
     share_topic: bool = False
-    stickers: bool = False
+    stickers: bool | str = False
     pending: str = field(default="", init=False)
 
     def marker(self, speaker: str, *, summary_only: bool = False) -> str:
@@ -73,8 +110,10 @@ class Convergence:
         if not ((first and (self.enabled or self.stickers)) or (last and (self.enabled or self.use_memory))):
             return ""
         rules = ["【本次对话约定】你和另一位讨论者轮流发言。先写给对方的正文。"]
-        if self.stickers:
-            rules.append(STICKER_RULE + "每轮都要有自己的表情。若有收尾或记忆标记，表情行排在标记之前。")
+        if self.stickers == "gemini":
+            rules.append(_smart_sticker_rule(speaker))
+        elif self.stickers:
+            rules.append(STICKER_RULE + "若有收尾或记忆标记，表情行排在标记之前。")
         if self.enabled:
             rules.append(
                 "围绕原题充分交流。先提出具体看法和理由，再接住对方的细节，补充新信息、例子或反例，"
@@ -146,7 +185,8 @@ class Convergence:
         decision = self._parse(speaker, reply, visible)
         confirmed = decision.suggests_end and bool(self.pending) and self.pending != speaker
         self.pending = speaker if decision.suggests_end else ""
-        return Decision(decision.text, decision.suggests_end, confirmed, decision.summary)
+        text, scene = split_scene(decision.text) if self.stickers == "gemini" else (decision.text, "")
+        return Decision(text, decision.suggests_end, confirmed, decision.summary, scene)
 
     def _parse(self, speaker: str, reply: str, visible: str) -> Decision:
         match = _MARK.search(reply)

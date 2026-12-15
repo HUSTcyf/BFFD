@@ -60,7 +60,7 @@ class OfflineChromeTests(BrowserCase):
     def prepare_panel(self):
         root = self.root
         for file in ["pc_browser.py", "duel.py", "config.py", "runs.py", "memory.py", "convergence.py", "game.py",
-                     "stickers.py"]:
+                     "stickers.py", "sticker_art.py"]:
             shutil.copyfile(pc_browser.ROOT / file, root / file)
         self.use(patch.object(server, "ROOT", root))
         config.save({"mode": "browser", "wait_timeout": 8, "gemini_timeout": 30})
@@ -196,7 +196,7 @@ class OfflineChromeTests(BrowserCase):
         backups = sorted((runs.RUNS_DIR/".before-resume").glob("*.json"))
         self.assertEqual([json.loads(b.read_text(encoding="utf8")) for b in backups],[record,preview])
 
-    def test_check_is_read_only_then_start_clears_restored_draft(self):
+    def test_check_and_start_preserve_restored_draft(self):
         self.prepare_panel()
 
         def play(topic):
@@ -210,13 +210,9 @@ class OfflineChromeTests(BrowserCase):
             self.assertEqual(sites["chatgpt"]["status"],"draft")
             self.assertNotIn("断网回填测试",str(sites))
             self.assertEqual(runs.load_all(),[first])
-        log = play("新问题")
-        self.assertEqual(sum("已清空" in line for line in log),1)
-        self.assertNotIn("断网回填测试",str(log))
-        second, old = runs.load_all()
-        self.assertEqual(first,old)
-        self.assertEqual((second["topic"],second["end_reason"]),("新问题","converged"))
-        self.assertEqual([m["round"] for m in second["messages"]],[0,1,2])
+        sites = server._browser_window.request("open",newRun=True)["sites"]
+        self.assertEqual(sites["chatgpt"]["status"], "draft")
+        self.assertEqual(runs.load_all(), [first])
 
     def test_legacy_resume_across_real_pipes_reuses_pair_and_original_file(self):
         self.prepare_panel()

@@ -107,22 +107,62 @@ test('开局可多选文件、移除单个、选择双方和开启本局斗图�
   assert.match(await el('#attachmentScope option:checked').textContent(),/DeepSeek/);
   await el('#chatAttachments .file-chip button').nth(1).click();
   await el('#attachmentScope').selectOption('both');
-  await el('#stickerMode').click();
+  await el('#smartStickers').click();
   await el('#topicInput').fill('请看文件');
   assert.deepEqual(requests('/api/start'),[]);
   await el('#startBtn').click();
   await el('#startBtn:enabled').waitFor();
   assert.deepEqual(requests('/api/start'),[{topic:'请看文件',mode:'browser',starter:'deepseek',
-    attachments:[packed(docs[0]),packed(docs[2])],attachment_scope:'both',stickers:true,gemini_review:false}]);
+    attachments:[packed(docs[0]),packed(docs[2])],attachment_scope:'both',stickers:'gemini',gemini_review:false}]);
   assert.ok(await el('#chatAttachments').isHidden());
-  assert.equal(await el('#stickerMode').getAttribute('aria-pressed'),'false');
+  assert.equal(await el('#smartStickers').getAttribute('aria-pressed'),'false');
   assert.deepEqual(requests('/api/config'),[]);
+});
+
+test('前端只提供智能斗图，默认关闭，可切换，提交后重置',async t=>{
+  const {page,el,requests}=await panel(t);
+  const smart=el('#smartStickers');
+  assert.equal(await page.getByRole('button',{name:'本地模板'}).count(),0);
+  assert.equal(await smart.getAttribute('aria-pressed'),'false');
+  await smart.click();
+  assert.equal(await smart.getAttribute('aria-pressed'),'true');
+  assert.match(await el('#stickerNote').innerText(),/画面描述发给 Gemini/);
+  await smart.click();
+  assert.ok(await el('#stickerNote').isHidden());
+  await smart.click();
+  for (const [width,height] of [[1366,768],[320,568],[844,390]]) {
+    await page.setViewportSize({width,height});
+    for (const item of [smart,el('#startBtn')]) {
+      const box=await item.boundingBox();
+      assert.ok(box && box.x>=0 && box.x+box.width<=width+1 && box.y>=0 && box.y+box.height<=height+1,
+        JSON.stringify({box,width,height}));
+    }
+  }
+  await el('#topicInput').fill('摸鱼');
+  await el('#startBtn').click();
+  await el('#startBtn:enabled').waitFor();
+  assert.deepEqual(requests('/api/start'),[{topic:'摸鱼',mode:'browser',stickers:'gemini',gemini_review:false}]);
+  assert.equal(await smart.getAttribute('aria-pressed'),'false');
+  assert.deepEqual(requests('/api/config'),[]);
+});
+
+test('生图期间可读正文，画面描述可在本地单独展开，转义网页文字',async t=>{
+  const run={id:'20261214-123456',topic:'摸鱼',mode:'browser',starter:'deepseek',status:'running',
+    max_rounds:2,stickers:'gemini',messages:[{speaker:'user',text:'摸鱼',round:0},
+      {speaker:'deepseek',round:1,text:'我没偷吃！\n【表情：被发现了】',
+        sticker_scene:'【画面：鲸尾藏着饼干<img src=x>】',sticker:{status:'generating',caption:'被发现了'}}]};
+  const {el}=await panel(t,{runs:[run]});
+  assert.match(await el('.sticker-caption').innerText(),/正在画/);
+  assert.doesNotMatch(await el('.msg-bubble').innerText(),/饼干/);
+  assert.equal(await el('.sticker img,.sticker-scene img').count(),0);
+  await el('.sticker-scene summary').click();
+  assert.match(await el('.sticker-scene').innerText(),/鲸尾藏着饼干<img src=x>/);
 });
 
 test('附件按手动草稿、Gemini 出题和选中题目隔离，重置释放文件',async t=>{
   const {el,requests} = await panel(t);
   await el('#chatFiles').setInputFiles(docs[0]);
-  await el('#stickerMode').click();
+  await el('#smartStickers').click();
   await el('[data-kind=gemini]').click();
   await el('#topicUseMemory').uncheck();
   await el('#topicFiles').setInputFiles(docs[1]);
@@ -139,7 +179,7 @@ test('附件按手动草稿、Gemini 出题和选中题目隔离，重置释放�
   assert.match(await el('#chatAttachments').textContent(),/文档.pdf/);
   await el('#resetChatBtn').click();
   assert.ok(await el('#chatAttachments').isHidden());
-  assert.equal(await el('#stickerMode').getAttribute('aria-pressed'),'false');
+  assert.equal(await el('#smartStickers').getAttribute('aria-pressed'),'false');
 });
 
 test('文件限制、换模式和小屏文件布局',async t=>{
@@ -150,7 +190,7 @@ test('文件限制、换模式和小屏文件布局',async t=>{
   await el('#chatFiles').setInputFiles([...docs,{...docs[1],name:'超长文件名'.repeat(10)+'.csv'}]);
   for(const [width,height] of [[1366,768],[320,568],[844,390]]) {
     await page.setViewportSize({width,height});
-    for(const selector of ['#startBtn','#attachmentScope','#chooseChatFiles','#stickerMode']) {
+    for(const selector of ['#startBtn','#attachmentScope','#chooseChatFiles','#smartStickers']) {
       const box = await el(selector).boundingBox();
       assert.ok(box && box.x>=0 && box.x+box.width<=width+1 && box.y>=0 && box.y+box.height<=height+1,
         JSON.stringify({selector,box,width,height}));
@@ -169,7 +209,7 @@ test('文件限制、换模式和小屏文件布局',async t=>{
 test('本地表情可下载，点评与玩家显示图片，文字兜底保留台词',async t=>{
   const run = {id:'20261214-123456',topic:'游泳',mode:'browser',starter:'deepseek',status:'done',
     end_reason:'max_rounds',max_rounds:2,stickers:true,
-    messages:[{speaker:'deepseek',round:1,text:'冲吧。\n【表情：起飞】',sticker:{status:'sent',caption:'起飞'}},
+    messages:[{speaker:'deepseek',round:1,text:'冲吧。\n【表情：起飞】',sticker:{status:'sent',caption:'起飞',source:'template'}},
       {speaker:'chatgpt',round:2,text:'等等我。\n【表情：哇】',sticker:{status:'text',caption:'哇'}}],
     review:{status:'done',text:'真精彩！\n【表情：赞】',sticker:{status:'local',caption:'赞'}}};
   const {el,posts} = await panel(t,{runs:[run]});
@@ -177,6 +217,7 @@ test('本地表情可下载，点评与玩家显示图片，文字兜底保留�
   assert.equal(await el('.cat-review p').innerText(),'真精彩！');
   assert.equal(await el('#stream .sticker a[download] img').count(),2);
   assert.equal(await el('.msg--deepseek .sticker img').getAttribute('src'),'/api/runs/'+run.id+'/stickers/1.png');
+  assert.match(await el('.msg--deepseek .sticker-caption').innerText(),/本地模板/);
   assert.match(await el('.cat-review .sticker img').getAttribute('alt'),/赞/);
   assert.deepEqual(posts,[]);
 });
@@ -381,7 +422,7 @@ test('未安装渲染依赖时在开始前说明只能发台词，原文件选�
   const {page,state,el,requests} = await panel(t);
   state.browser.sticker_installed = false;
   await page.reload();
-  await el('#stickerMode').click();
+  await el('#smartStickers').click();
   assert.match(await el('#stickerNote').textContent(),/仅.*文字.*npm/);
   await el('#chatFiles').setInputFiles(docs[0]);
   assert.ok(await el('#chatAttachments').isVisible());
@@ -583,25 +624,25 @@ test('预检被官网草稿拦下时解释未发送，查看设置不发起任�
   assert.deepEqual(posts,[]);
 });
 
-test('设置页说明只有开局才清空草稿，展示本身不会清理或发送', async t => {
+test('设置页说明开局保留草稿，展示本身不会清理或发送', async t => {
   const {page,state,el,posts} = await panel(t,{connected:true,sites:withDraft});
   await el('#navSettings').click();
   await el('#webNotice').filter({hasText:'开始对话'}).waitFor();
-  assert.match(await el('#webNotice').textContent(),/保留草稿.*清空.*附件/);
-  assert.match(await el('#device').textContent(),/开局清空草稿/);
-  assert.equal(await el('#device.is-off').count(),0);
+  assert.match(await el('#webNotice').textContent(),/保留草稿.*待发附件/);
+  assert.match(await el('#device').textContent(),/请处理官网草稿/);
+  assert.equal(await el('#device.is-off').count(),1);
   state.browser.sites.deepseek={status:'login',message:'请登录'};
   await page.reload();
   await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
   assert.equal(await el('#device.is-off').count(),1);
-  assert.doesNotMatch(await el('#device').textContent(),/开局清空草稿/);
+  assert.doesNotMatch(await el('#device').textContent(),/请处理官网草稿/);
   assert.deepEqual(posts,[]);
 });
 
-test('重置窗口清除两份草稿、候选、旧统计和日志，保留设置、历史和连接', async t => {
-  const run = {id:'first',topic:'保留这条',mode:'browser',starter:'deepseek',max_rounds:5,
+test('重置窗口确认后只移除选中记录，回填完整原题并跨刷新保存编辑', async t => {
+  const run = {id:'first',revision:'e'.repeat(64),topic:'保留这条\n' + '原题 <b>完整</b>\n'.repeat(250),mode:'browser',starter:'deepseek',max_rounds:5,
     status:'failed',messages:[{speaker:'user',text:'历史主题',round:0}]};
-  const {page,el,posts,state,expectText} = await panel(t,{runs:[run]});
+  const {page,el,posts,state,expectText} = await panel(t,{runs:[{...run,id:'other'},run],connected:true});
   const input = el('#topicInput');
   await input.fill('手动未发草稿');
   await el('[data-kind=gemini]').click();
@@ -614,27 +655,78 @@ test('重置窗口清除两份草稿、候选、旧统计和日志，保留设�
   const before = JSON.stringify({posts,state});
   assert.equal(await el('#resetChatBtn').count(),1);
   await el('#resetChatBtn').click();
+  assert.match(await el('#deleteNote').innerText(), /覆盖已有的未发草稿/);
+  assert.equal(await el('#deleteTopic').textContent(),run.topic);
+  await el('#deleteCancel').click();
+  assert.equal(await input.inputValue(),question);
+  assert.equal(JSON.stringify({posts,state}),before);
+  await el('#resetChatBtn').click();
+  await el('#deleteConfirm').click();
+  await el('[data-run=first]').waitFor({state:'detached'});
   await expectText({topicTitle:'新建对话', runStateText:'空闲', statRounds:'0 / 0'});
   assert.equal(await el('.round-pip, .hist-item.is-active, .msg--user, .msg, .cat-review').count(),0);
   assert.equal(await el('#logbar').isVisible(),false);
   assert.equal(await el('#logBody').textContent(),'');
   assert.equal(await el('[data-kind=manual]').getAttribute('aria-pressed'),'true');
-  assert.equal(await input.inputValue(),'');
+  assert.equal(await input.inputValue(),run.topic);
   assert.equal(await el('#hintMemory').textContent(),'开');
   assert.equal(await el('#topicOptions button, #cuePreview input').count(),0);
   assert.equal(await el('#topicSources').textContent(),'');
-  assert.equal(JSON.stringify({posts,state}),before);
+  assert.deepEqual(posts.at(-1),['/api/runs/delete',{id:'first',revision:run.revision}]);
+  assert.equal(state.browser.window_open,true);
   assert.equal(await el('.hist-item').count(),1);
   await el('[data-kind=gemini]').click();
   assert.ok(await el('#topicUseMemory').isChecked());
   assert.equal(await input.inputValue(),'');
   await el('#dismissTopics').click();
+  await el('[data-kind=manual]').click();
+  assert.equal(await input.inputValue(),run.topic);
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await input.inputValue(),run.topic);
+  await input.fill('编辑后的原题');
   await page.reload();
   await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
   assert.equal(await el('#topicTitle').textContent(),'新建对话');
-  await el('[data-run=first]').click();
-  assert.equal(await el('#topicTitle').textContent(),'保留这条');
+  assert.equal(await input.inputValue(),'编辑后的原题');
+  await input.fill('');
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await input.inputValue(),'');
   assert.deepEqual(posts.filter(([path])=>path==='/api/start'||path==='/api/stop'),[]);
+});
+
+test('标签页无法保存原题时不删除本局', async t => {
+  const {page,el,posts}=await panel(t,{runs:deletionRows()});
+  await page.evaluate(()=>{ Storage.prototype.setItem=()=>{throw new Error('quota');}; });
+  await el('#resetChatBtn').click();
+  await el('#deleteConfirm').click();
+  await el('#toast.is-err').filter({hasText:'无法在当前标签页保存题目'}).waitFor();
+  assert.deepEqual(posts,[]);
+  assert.equal(await el('.hist-item').count(),2);
+});
+
+test('重置时记录变化保留草稿，重新确认后成功开局释放回填题', async t => {
+  const runs=deletionRows();
+  const {page,el,requests}=await panel(t,{runs});
+  const input=el('#topicInput');
+  await input.fill('已有草稿');
+  await el('#resetChatBtn').click();
+  runs[0].revision='f'.repeat(64);
+  await el('#deleteConfirm').click();
+  await el('#toast.is-err').filter({hasText:'重新确认'}).waitFor();
+  assert.equal(await input.inputValue(),'已有草稿');
+  assert.equal(await el('.hist-item').count(),2);
+  await el('#resetChatBtn:enabled').click();
+  await el('#deleteConfirm').click();
+  await el('[data-run=done]').waitFor({state:'detached'});
+  assert.equal(await input.inputValue(),runs[0].topic);
+  await el('#startBtn:enabled').click();
+  await el('#logbar').waitFor();
+  assert.equal(requests('/api/start')[0].topic,runs[0].topic);
+  await page.reload();
+  await el('#hintMode').filter({hasText:'PC 网页'}).waitFor();
+  assert.equal(await input.inputValue(),'');
 });
 
 test('任务运行时禁止重置，完成后重置清除退出日志，刷新不会带回旧日志', async t => {

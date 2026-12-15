@@ -1,9 +1,10 @@
 import { ChatTab, WebError, checkFiles, providers } from './driver.mjs';
 import { resumeExisting, threadId, threadKey } from './resume.mjs';
 import { archive } from './archive.mjs';
+import { generateSticker } from './sticker-preview.mjs';
 
 // Reuse a unique matching page in the paired Chrome window.
-// Private history lookups never take over the user's new-chat/login tabs.
+// A new task may navigate an idle provider tab, never reuse an old document binding.
 export function workspace(context, notify = () => {}) {
   const homes = new Map();
   const histories = new Map();
@@ -51,6 +52,10 @@ export function workspace(context, notify = () => {}) {
     staged = null;
     clearTimeout(expiry);
     if (!['send','read'].includes(cmd.op)) opening = null;
+    if (cmd.op==='tidy') {
+      prepared=false;
+      return {counts:await context.call({op:'tidy'})};
+    }
     if (cmd.op==='archive') {
       prepared=false;
       return archive(context,cmd);
@@ -65,7 +70,7 @@ export function workspace(context, notify = () => {}) {
         if (!info.doc || threadId(cmd.site,info.url)!==cmd.id)
           throw new WebError('原会话页面正在变化，请稍后再打开。');
         await page.call('focus',{doc:info.doc,foreground:true});
-      } else await context.call({op:'create',site:cmd.site,path:prefix+cmd.id,active:true});
+      } else await context.ensurePage(cmd.site,prefix+cmd.id,true);
       return {};
     }
     if (cmd.op === 'stage') {
@@ -100,6 +105,7 @@ export function workspace(context, notify = () => {}) {
         throw new WebError('Gemini 提示为空或超出长度限制');
       host = await selectTab('gemini', host);
       if (login) {await host.showLogin();return {};}
+      if (cmd.action==='ask' && context.sitePage) await host.activateTurn();
       const site = await host.open();
       if (site.status === 'login') site.message = '请返回设置，点击「手动登录 Gemini」使用普通 Chrome';
       if (cmd.action === 'check') return {site};
@@ -107,7 +113,9 @@ export function workspace(context, notify = () => {}) {
       await host.confirmReady();
       host.used = true;
       await host.send(cmd.text,cmd.attachments);
-      const text = await host.read(cmd.timeout, appChoice => notify({progress: {appChoice}}));
+      notify({progress:{stage:'clicked'}});
+      const text = await host.read(cmd.timeout, appChoice => notify({progress: {appChoice}}),
+        progress=>notify({progress}));
       return {text,links:host.links || [],threadId:threadId('gemini',host.page.url())};
     }
     if (cmd.op === 'login') {
@@ -142,7 +150,7 @@ export function workspace(context, notify = () => {}) {
         const tab = await getTab(site, link, newRun);
         sites[site] = await tab.open(link, options);
         // Some clients still show the home URL while rendering past messages.
-        // Leave that page alone. Try a fresh blank tab once, before any edit.
+        // Return to the homepage once in the same idle tab.
         if (newRun && sites[site].status === 'occupied') {
           tab.used = true;
           const fresh = await getTab(site);
@@ -151,11 +159,6 @@ export function workspace(context, notify = () => {}) {
         if (link && sites[site].status === 'draft') sites[site].history = true;
         progress();
       }));
-      if (newRun && Object.values(sites).every(info => ['ready','draft'].includes(info.status))) {
-        await Promise.all([...homes].map(async ([site,tab]) => {
-          sites[site] = await tab.prepareNewChat();
-        }));
-      }
       prepared = Object.values(sites).every(info => info.status === 'ready');
       if (!prepared) opening = null;
       return {sites};
@@ -186,6 +189,7 @@ export function workspace(context, notify = () => {}) {
       // An echoed question proves the destination even if the answer later
       // times out. A provisional URL or a previous answer cannot pin it.
       const text = await tab.read(cmd.timeout, undefined, cmd.reportStage===true ? progress=>{
+        progress.hasThread=!!threadId(cmd.site,tab.page.url());
         if (['response','actions','answer'].includes(progress.stage)) {
           const current=address();
           if (current.threadId) pinned??=current;
@@ -203,6 +207,10 @@ export function workspace(context, notify = () => {}) {
     throw new WebError('未知的网页操作');
   }
   return async cmd => {
+    // Image requests use the shared Gemini tab. Even a rejected request
+    // must preserve the relay's prepared pages, next speaker and opening files.
+    if (cmd.op==='gemini' && cmd.action==='sticker')
+      return generateSticker(context,cmd,notify);
     try {
       return await execute(cmd);
     } catch (err) {

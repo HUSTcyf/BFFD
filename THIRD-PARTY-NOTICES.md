@@ -18,7 +18,9 @@
 - [Markdown It Plugins](https://mdit-plugins.github.io/katex.html) 提供数学分隔符识别。构建中包含 `@mdit/plugin-katex` 1.2.1、`@mdit/plugin-tex` 1.3.0 和 `@mdit/helper` 1.2.1，分别随附 [KaTeX 插件](web/vendor/LICENSE.mdit-plugin-katex)、[TeX 插件](web/vendor/LICENSE.mdit-plugin-tex)和[辅助库](web/vendor/LICENSE.mdit-helper)的 MIT 许可。
 - [esbuild](https://github.com/evanw/esbuild) 仅用于开发时打包，采用 MIT 许可。版本与完整性值见 [browser/package-lock.json](browser/package-lock.json)。
 
-## 本地表情渲染
+## 表情生成与本地渲染
+
+- 智能斗图会将[角色立绘](web/assets/ATTRIBUTION.md)与画面描述提交给 Gemini 网页。启用前请确认有权提交素材并使用该服务。仓库不包含网页生图的试样或账号数据。
 
 - [MemeCrafters/meme-generator-rs](https://github.com/MemeCrafters/meme-generator-rs/tree/v0.2.3) 及 Node 绑定 `@memecrafters/meme-generator` 0.2.3 采用 [MIT 许可](https://github.com/MemeCrafters/meme-generator-rs/blob/v0.2.3/LICENSE)，Copyright (c) 2021 MeetWq。对应的[许可全文](browser/stickers/LICENSE.meme-generator-rs)随项目保留。平台原生依赖及完整性值见 [package-lock.json](browser/package-lock.json)。
 - [三张表情底图](browser/stickers/)由本项目自制，遵循本项目的 [MIT 许可](LICENSE)。渲染只使用本机可用字体，不分发字体文件、上游表情素材包、ComfyUI 或 Z-Image-Turbo 权重。

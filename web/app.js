@@ -108,15 +108,15 @@
     }
     const draft = media[S.kind];
     $('fileTools').hidden = $('topicFileTools').hidden = !web;
-    $('stickerMode').setAttribute('aria-pressed',String(draft.stickers));
+    $('smartStickers').setAttribute('aria-pressed',String(draft.stickers));
     $('stickerNote').hidden = !draft.stickers;
     $('stickerNote').textContent = S.state?.browser?.sticker_installed===false
       ? '未找到表情渲染器，本局仅发文字。安装请运行 npm ci --prefix browser --omit=dev'
-      : '本局用短句配图，随正文提交给对方。末轮与点评只在本地展示。';
+      : '按语境配图时，把角色立绘、设定和本轮画面描述发给 Gemini 网页。每张约等 1 分钟，失败时自动使用本地模板。末轮也可生图，点评仅用模板。';
     $('attachmentScope').value = draft.scope;
     const starter = SPEAKER[S.state?.config?.starter]?.sub;
     $('attachmentScope').options[0].textContent = '仅发给 '+(starter || '发起方');
-    for (const id of ['chooseChatFiles','chooseTopicFiles','chatFiles','topicFiles','stickerMode','attachmentScope'])
+    for (const id of ['chooseChatFiles','chooseTopicFiles','chatFiles','topicFiles','smartStickers','attachmentScope'])
       $(id).disabled = locked || !web;
     renderFiles(S.kind,'chatAttachments',locked);
     renderFiles('topics','topicAttachments',locked);
@@ -164,8 +164,9 @@
         add(event.dataTransfer.files);
       };
     }
-    $('stickerMode').onclick = () => {
-      media[S.kind].stickers = !media[S.kind].stickers;
+    $('smartStickers').onclick = () => {
+      const draft = media[S.kind];
+      draft.stickers = !draft.stickers;
       renderConnection();
     };
     $('attachmentScope').onchange = () => { media[S.kind].scope = $('attachmentScope').value; };
@@ -201,7 +202,7 @@
     if (!data || typeof data !== 'object' || Array.isArray(data))
       throw new Error('BFFD 响应不完整，请核对当前状态后再操作。');
     if (!r.ok || data.ok === false) {
-      throw new Error(data.error || `HTTP ${r.status}`);
+      throw Object.assign(new Error(data.error || `HTTP ${r.status}`), {rejected:true});
     }
     return data;
   }
@@ -340,7 +341,7 @@
       browser?.window_open ? '普通 Chrome 扩展已连接 · 三站共用一个窗口' :
       '普通 Chrome · 在同一个窗口登录三站。扩展只需加载一次。';
     $('hintMode').textContent = web ? 'PC 网页 · 登录与连接 ↗' : '手机 ADB · 运行中请勿操作手机';
-    $('startBtn').title = web ? '清空两站新会话的输入内容和待发附件，再发送本题' : '开始对话';
+    $('startBtn').title = web ? '复用官网标签，有草稿或待发附件时暂停' : '开始对话';
     const empty = $('stream').querySelector('.empty-text');
     if (empty) empty.textContent = S.kind === 'gemini' ? '点「Gemini 出题」挑选开场，改到满意再开始。' :
       web ? '输入一个主题，让 DeepSeek 和 ChatGPT 在电脑浏览器中轮流回应。' :
@@ -375,17 +376,17 @@
     const known = Object.keys(sites).length > 0;
     const el = $('device');
     el.classList.toggle('is-on', ready === 2 && !checking && !browser?.setup);
-    const blocked = !!browser?.setup || (known && ready < 2 && !onlyDraft && !checking);
+    const blocked = !!browser?.setup || (known && ready < 2 && !checking);
     el.classList.toggle('is-off', !checking && blocked);
     el.querySelector('.device-text').textContent = 'PC 网页';
     el.querySelector('.device-serial').textContent = checking ? (verifying ? '等待验证' : '检查中') :
-      onlyDraft ? '开局清空草稿' : known ? ready + ' / 2 就绪' : browser?.window_open ? '扩展已连接' : '连接 Chrome';
+      onlyDraft ? '请处理官网草稿' : known ? ready + ' / 2 就绪' : browser?.window_open ? '扩展已连接' : '连接 Chrome';
     const notice = S.action === 'connect' ? '请保留普通 Chrome 窗口，正在连接本地扩展…' :
       browser?.setup || (checking ? (job?.running ? '对话预检中，两站就绪后才会发送。' : '只检查页面状态，不发送消息。') :
       ready === 2 && browser?.window_open ? '两站均已就绪。保持专用窗口打开，开始前会直接核对当前页面。' :
       ready === 2 ? '两站上次检查均已就绪。每次对话开始前会重新检查。' :
       Object.values(sites).some(s => s.history) ? '请先手动处理原会话里的草稿，再初始化记忆。' :
-      onlyDraft ? '检查连接会保留草稿。点「开始对话」会清空两站新会话中的文字和待发附件，需要保留的内容请先另存。' :
+      onlyDraft ? '检查连接和「开始对话」都会保留草稿。请先处理官网输入框里的文字和待发附件，再检查连接。' :
       Object.values(sites).some(s=>s.status === 'challenge') ?
         '已暂停。请在普通 Chrome 原标签中完成验证，保持窗口打开，再检查一次。' :
       restricted ? '官网拒绝访问。请在专用窗口核对访问权限，稍后再试。' :
@@ -497,7 +498,8 @@
     const policy = cfg.gemini_review ?
       '恢复时不读写记忆。正常结束后将主题和公开发言节选发给 Gemini 点评一次。' :
       '恢复时不读写记忆，不点评。';
-    $('resumeHint').textContent = (issue ? issue + '。' : note || hint) + policy;
+    const smart = r.stickers === 'gemini' ? '本局沿用智能斗图，配图时会向 Gemini 提交立绘、设定和画面描述。' : '';
+    $('resumeHint').textContent = (issue ? issue + '。' : note || hint) + smart + policy;
     $('resumeBtn').disabled = !!(locked || issue);
   }
 
@@ -664,6 +666,11 @@
     const original = {text:message.text, image:''};
     if (!meta || !/^[0-9]{8}-[0-9]{6}(?:-[0-9]{6})?$/.test(run.id) ||
         !/^(?:[1-9][0-9]{0,8}|review)$/.test(slot)) return original;
+    if (meta.status==='generating') {
+      original.image = '<small class="sticker-caption" role="status">' +
+        (run.status==='running' ? 'Gemini 正在画这张表情…' : '生图中断，未转发') + '</small>';
+      return original;
+    }
     if (meta.status==='text' || meta.missing) {
       original.image = '<small class="sticker-caption">表情仅显示文字</small>';
       return original;
@@ -671,13 +678,14 @@
     const status = {local:'本地展示',sent:'已随正文提交',unsent:'正文和表情均未发送',
       unconfirmed:run.status==='running'?'等待提交':'提交未确认'};
     if (!Object.hasOwn(status,meta.status)) return original;
+    const source = meta.source==='gemini' ? 'Gemini 生图 · ' : meta.source==='template' ? '本地模板 · ' : '';
     const url = '/api/runs/'+run.id+'/stickers/'+slot+'.png';
     const text = String(message.text).replace(/\n【表情[：:]([^】\n]+)】$/, (line,caption)=>
       caption===meta.caption ? '' : line).trimEnd();
     return {text,image:`<figure class="sticker">
       <a href="${url}" download="bffd-${slot}.png" title="下载表情">
         <img width="500" height="500" loading="lazy" src="${url}" alt="表情 · ${esc(meta.caption)}">
-      </a><figcaption class="sticker-caption">${status[meta.status]}</figcaption></figure>`};
+      </a><figcaption class="sticker-caption">${source}${status[meta.status]}</figcaption></figure>`};
   }
 
   function renderStream() {
@@ -740,6 +748,8 @@
       const sp = SPEAKER[m.speaker] || SPEAKER.deepseek;
       const isLatest = i === latestIdx;
       const content = withSticker(run,m,m.round);
+      const scene = run.stickers==='gemini' && m.sticker_scene?.match(/^【画面[：:]([^【】\r\n]+)】/u)?.[1];
+      const direction = scene ? `<details class="sticker-scene"><summary>画面描述</summary>${esc(scene)}</details>` : '';
       const frames = getFrames(run,i);
       const plain = rawReplies.has(i);
       const body = plain ? esc(m.text) : window.renderReply?.(content.text,m.layout,frames) ?? esc(content.text);
@@ -759,7 +769,7 @@
                 m.suggests_end ? '<span class="msg-end">建议收尾</span>' :
                 isLatest ? '<span class="msg-new">最新</span>' : ''}
             </div>
-            <div class="msg-bubble">${body}</div>${content.image}
+            <div class="msg-bubble">${body}</div>${content.image}${direction}
           </div>
         </div>`);
     });
@@ -974,12 +984,42 @@
     if (location.hash === '#new') history.replaceState(null, '', location.pathname + location.search);
   }
 
+  // Only a reset topic survives reloads, never attachments or ordinary drafts.
+  const resetKey = 'bffd.resetTopic';
+  let trackingTopic = false;
+  function storeTopic(text) {
+    try {
+      if (text) sessionStorage.setItem(resetKey, text);
+      else sessionStorage.removeItem(resetKey);
+      trackingTopic = !!text;
+      return true;
+    } catch {
+      toast('无法在当前标签页保存题目，请先复制原题。', 'err');
+      return false;
+    }
+  }
+
   function resetChat() {
     if ($('resetChatBtn').disabled || !S.state) return;
+    const run = currentRun();
+    if (run?.id) {
+      if (!run.revision || !run.topic?.trim() || !['done','failed','stopped'].includes(run.status))
+        return toast('当前记录还不能重置，请刷新后核对。', 'err');
+      return askDelete(run.id, true);
+    }
+    // A launch can fail before creating a record. Never delete a previous run.
+    const topic = run?.topic || S.drafts.manual || $('topicInput').value;
+    if (Object.values(S.drafts).some(text => text.trim() && text !== topic) &&
+        !window.confirm('重置会覆盖已有的未发草稿，是否继续？')) return;
+    if (topic && !storeTopic(topic)) return;
+    showResetDraft(topic);
+  }
+
+  function showResetDraft(topic) {
     S.composeDraft = true;
     S.runId = S.starting = S.cues = S.pickedMemory = S.syncNote = null;
     S.logView = 'hidden';
-    S.drafts = {manual:'', gemini:''};
+    S.drafts = {manual:topic, gemini:''};
     releaseMedia();
     clearTopics();
     $('cuePreview').replaceChildren();
@@ -1063,7 +1103,7 @@
       }
       const body = { topic, mode, gemini_review: $('cfgReview').checked };
       if (draft !== media[S.kind]) throw new Error('设置已更改，请核对本局附件');
-      if (draft.stickers) body.stickers = true;
+      if (draft.stickers) body.stickers = 'gemini';
       if (draft.files.length) {
         body.starter = draft.starter;
         body.attachment_scope = draft.scope;
@@ -1075,6 +1115,7 @@
       }
       const job = await api('/api/start', body);
       media[S.kind] = emptyMedia();
+      if (S.kind === 'manual' && trackingTopic) storeTopic('');
       S.drafts[S.kind] = '';
       $('topicInput').value = '';
       if (S.kind === 'gemini') {
@@ -1193,7 +1234,7 @@
       await refresh();
       status = result.supported ?
         `已核对 ${result.matched}/${result.total} 条，更新 ${result.updated} 条排版。` :
-        '请在 Chrome 重新加载 BFFD 1.1.18 或更新版本后再读取排版。';
+        '请在 Chrome 重新加载 BFFD 1.1.27 或更新版本后再读取排版。';
       if (result.linked) status+=`已关联 ${result.linked} 个官网会话。`;
       if (result.supported && result.total>result.matched)
         status+='未匹配的回答保留原样。可先打开原页，等消息显示后再更新。';
@@ -1210,12 +1251,20 @@
   }
 
   let deleteTarget;
-  function askDelete(id) {
+  function askDelete(id, reset = false) {
     const run = S.state.runs.find(r => r.id === id);
     if (S.action || !run?.revision || !['done','failed','stopped'].includes(run.status)) return;
     const n = confirmedMessages(run).filter(m=>m.speaker !== 'user').length;
     const status = {done:'已完成',failed:'失败',stopped:'已停止'}[run.status];
-    deleteTarget = {id, revision:run.revision};
+    deleteTarget = {id, revision:run.revision, topic:reset ? run.topic : null};
+    $('deleteTitle').textContent = reset ? '重置本局并保留原题？' : '删除这条本地会话？';
+    $('deleteConfirm').textContent = reset ? '确认重置' : '确认删除';
+    const drafts = {...S.drafts, [S.kind]:$('topicInput').value};
+    const overwrite = Object.values(drafts).some(text => text.trim() && text !== run.topic);
+    $('deleteNote').textContent = (reset
+      ? '将移除本局本地记录、点评和表情，清空附件和候选题。原题回填到手动输入框，当前标签页刷新后仍保留。' +
+        (overwrite ? '这会覆盖已有的未发草稿。' : '')
+      : '将永久删除这条本地历史和其中的点评。') + '官网对话、记忆和恢复备份不受影响。';
     $('deleteTopic').textContent = run.topic;
     $('deleteMeta').textContent = `${run.started || id} · ${n} 轮 · ${status}`;
     $('deleteDialog').showModal();
@@ -1223,21 +1272,38 @@
 
   async function deleteRun() {
     if (S.action || !$('deleteDialog').open || !deleteTarget) return;
-    const target = deleteTarget;
+    const {id, revision, topic} = deleteTarget;
+    const reset = topic !== null;
+    const wasCurrent = currentRun()?.id === id;
+    const previous = trackingTopic ? S.drafts.manual : '';
+    if (reset && ($('resetChatBtn').disabled || !wasCurrent)) {
+      $('deleteDialog').close();
+      return toast('当前会话已变化，请重新核对。', 'err');
+    }
+    if (reset && !storeTopic(topic)) {
+      $('deleteDialog').close();
+      return;
+    }
     S.action = 'delete';
     $('deleteDialog').close();
     renderConnection();
     try {
-      await api('/api/runs/delete', target);
-      if (currentRun()?.id === target.id) {
+      await api('/api/runs/delete', {id, revision});
+      S.state.runs = S.state.runs.filter(r => r.id !== id);
+      if (reset) {
+        showResetDraft(topic);
+        return;
+      }
+      if (wasCurrent) {
         S.runId = S.starting = S.syncNote = null;
         S.composeDraft = true;
       }
-      if (S.state.job?.record_id === target.id) S.logView = 'hidden';
-      S.state.runs = S.state.runs.filter(r => r.id !== target.id);
+      if (S.state.job?.record_id === id) S.logView = 'hidden';
       renderAll();
       toast('本地会话已删除', 'ok');
     } catch (e) {
+      // If the response was lost the deletion may have succeeded. Keep the saved topic.
+      if (reset && e.rejected) storeTopic(previous);
       toast(e.message, 'err');
     } finally {
       S.action = '';
@@ -1414,7 +1480,7 @@
     for (const b of document.querySelectorAll('#topicModes button'))
       b.disabled = locked;
     $('startBtn').disabled = locked || (S.kind === 'gemini' && !$('topicInput').value.trim());
-    $('topicInput').readOnly = S.action === 'start';
+    $('topicInput').readOnly = S.action === 'start' || S.action === 'delete';
     const use = $('topicUseMemory').checked;
     const web = $('topicSearch').checked;
     $('cuePreview').hidden = !use;
@@ -1572,7 +1638,11 @@
       selectTopicMode(b.dataset.kind);
       if (S.kind === 'gemini') showTopics();
     };
-    $('topicInput').oninput = () => { if (S.kind === 'gemini') renderConnection(); };
+    $('topicInput').oninput = () => {
+      S.drafts[S.kind] = $('topicInput').value;
+      if (S.kind === 'manual' && trackingTopic) storeTopic(S.drafts.manual);
+      if (S.kind === 'gemini') renderConnection();
+    };
     $('topicUseMemory').onchange = () => { clearTopics(); showCues(); };
     $('cuePreview').onchange = $('topicSearch').onchange = () => { clearTopics(); renderConnection(); };
     $('dismissTopics').onclick = () => $('topicDialog').close();
@@ -1806,6 +1876,13 @@
   // ---------------------------------------------------------------- 启动
 
   bind();
+  try {
+    const saved = sessionStorage.getItem(resetKey);
+    if (saved) {
+      trackingTopic = true;
+      $('topicInput').value = S.drafts.manual = saved;
+    }
+  } catch { /* Storage can be disabled for this origin. */ }
   switchView('chat');
   refresh();
 })();

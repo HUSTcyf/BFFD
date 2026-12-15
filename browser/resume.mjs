@@ -181,7 +181,11 @@ function recoveredVote(site, pairs, extra) {
 
 // Only the wrappers written by BFFD may surround the expected text. A
 // different prompt can end with the same words (e.g. 不同意 vs 同意).
-function matchesPrompt({topic,turns,pendingPrompt}, text, index) {
+function matchesPrompt(cmd,pair,index) {
+  return matchesText(cmd,pair.prompt,index) || !!pair.echo && matchesText(cmd,pair.echo,index);
+}
+
+function matchesText({topic,turns,pendingPrompt}, text, index) {
   const prompt = normalize(text);
   if (index===turns.length && pendingPrompt && fingerprint(prompt)!==pendingPrompt) return false;
   const expected = normalize(index ? turns[index-1] : topic);
@@ -205,13 +209,15 @@ function matchesPrompt({topic,turns,pendingPrompt}, text, index) {
   return prompt.endsWith(seed) || prompt.includes(seed + rules);
 }
 
-function matchesAnswer(pair,saved) {
-  const expected=normalize(saved);
+function matchesAnswer(cmd,pair,index) {
+  // Only the source reply contains the visual direction. The next prompt
+  // must still match the public text exactly, without this suffix.
+  const expected=normalize(cmd.turns[index]+(cmd.scenes?.[index] || ''));
   return [pair.answer,pair.legacyAnswer].some(text=>text && normalize(publicPart(text))===expected);
 }
 
 function matchesSaved(cmd, pair, index) {
-  return matchesPrompt(cmd,pair.prompt,index) && matchesAnswer(pair,cmd.turns[index]);
+  return matchesPrompt(cmd,pair,index) && matchesAnswer(cmd,pair,index);
 }
 
 // With a virtual list, a new pair can replace an old one without changing
@@ -234,8 +240,9 @@ function historyOffsets(cmd, snapshots, other) {
   // full input. Never skip a gap in the middle, or trust two partial lists.
   if (offsets[starter] && offsets[other]) fail(starter,'两边都缺少前文，请向上滚动加载原会话');
   if (offsets[starter]) {
-    const opening = normalize(snapshots[other][0].prompt);
-    if (!opening.startsWith(normalize('【本轮主题】'+topic+'【本次对话约定】')))
+    const opening = snapshots[other][0];
+    const start=normalize('【本轮主题】'+topic+'【本次对话约定】');
+    if (![opening.prompt,opening.echo].some(text=>text && normalize(text).startsWith(start)))
       fail(other,'原题和开场约定未能核对，请加载原会话前文');
   }
   return offsets;
@@ -249,7 +256,7 @@ function checkLatest(cmd, snapshots, sender, recipient) {
   const [source]=snapshots[sender], [target]=snapshots[recipient];
   if (!matchesSaved(cmd,source,n-1)) fail(sender,'最新问答与本地末轮不匹配');
   const previous=matchesSaved(cmd,target,n-2);
-  if (matchesPrompt(cmd,target.prompt,n)) {
+  if (matchesPrompt(cmd,target,n)) {
     if (previous) fail(recipient,'末轮与上一条问答相同，无法确认是否有新回答');
     return target;
   }
@@ -273,9 +280,9 @@ function checkHistory(cmd, snapshots, other) {
     }
     const pair = snapshots[site][index];
     if (!pair) fail(site,'官网轮次不匹配');
-    if (!matchesPrompt(cmd,pair.prompt,i)) fail(site,'原题或上一轮发言不匹配，请选中对应的原会话');
+    if (!matchesPrompt(cmd,pair,i)) fail(site,'原题或上一轮发言不匹配，请选中对应的原会话');
     if (i===turns.length) return pair;
-    if (!matchesAnswer(pair,turns[i])) fail(site,'官网回复与本地记录不符');
+    if (!matchesAnswer(cmd,pair,i)) fail(site,'官网回复与本地记录不符');
   }
 }
 

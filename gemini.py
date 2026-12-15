@@ -214,8 +214,12 @@ def review_prompt(record: dict) -> str:
     )
 
 
-def review(window, prompt):
-    reply = window.gemini("ask", prompt)
+def review(window, prompt, *, log=None):
+    reply = window.gemini("ask", prompt, **({"log": log} if log else {}))
+    return validated_review(reply)
+
+
+def validated_review(reply):
     text = reply["text"].strip()
     if not 10 <= len(text) <= 600 or contains_footer(text) or _UNSUITABLE.search(_clean(text)):
         raise BrowserError("未取得合适的点评，原对话已保留。")

@@ -2,6 +2,8 @@
 
 [项目首页](../../README.md) · [第三方声明](../../THIRD-PARTY-NOTICES.md)
 
+启用[智能斗图](../../docs/USAGE.md#附件与斗图)后，BFFD 会将本轮发言者的 `whale_full.png` 或 `dragon_full.png` 作为参考图交给 Gemini 网页。猫娘点评只在本机配字，不上传 `gemini.png`。本地模板使用[另备的底图](../../browser/stickers/)。
+
 三位 AI 角色立绘由 [ZipZipPipe](https://www.pixiv.net/users/18604994) 创作。DeepSeek 鲸鱼娘的形象原型「溟月」由上善无形创作。**请保留作者署名，角色素材限非商用。** 项目代码的 MIT 许可证不涵盖这些图像。
 
 | 角色与页面文件 | 原图与来源 |

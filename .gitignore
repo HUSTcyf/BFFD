@@ -29,6 +29,8 @@ output/playwright/
 # PC 网页模式的独立 Chrome 用户目录和可选依赖
 /.bffd-browser/
 /.bffd-gemini/
+/.bffd-sticker-preview/
+/web/sticker-previews/
 /browser/node_modules/
 config.json.tmp
 

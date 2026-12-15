@@ -113,7 +113,7 @@ def _review_once(record_id: str, sink: list):
         with _job_lock:
             window = _visible_session()
         sink.append("  [Gemini] 对话已结束，正在生成本局点评")
-        text, thread_id = gemini.review(window, prompt)
+        text, thread_id = gemini.review(window, prompt, log=sink.append)
         review = {"status": "done", "text": text}
         sticker, _ = stickers.prepare(record,"gemini","review",review["text"],forward=False)
         if sticker:
@@ -728,7 +728,9 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = config.load()
                 files = pc_browser.checked_files(body.pop("attachments", []))
                 with_stickers = body.pop("stickers",False)
-                if type(with_stickers) is not bool or (with_stickers and (cfg["mode"] != "browser" or body.get("game"))):
+                if type(with_stickers) is not bool and with_stickers != "gemini":
+                    raise ValueError("斗图模式无效")
+                if with_stickers and (cfg["mode"] != "browser" or body.get("game")):
                     raise ValueError("斗图仅用于 PC 网页普通对话")
                 scope = body.pop("attachment_scope", "starter")
                 if scope not in ("starter","both"):
@@ -765,7 +767,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif body.get("share_topic") is True:
                     argv.append("share-topic")
                 if with_stickers:
-                    argv.append("stickers")
+                    argv.append("smart-stickers" if with_stickers == "gemini" else "stickers")
                 recipients = list(pc_browser.SITES) if scope == "both" else [who]
                 self._json(start_job(argv, f"对话 {rounds} 轮 · {topic[:16]}", mode=cfg["mode"],
                                      review=cfg["gemini_review"],

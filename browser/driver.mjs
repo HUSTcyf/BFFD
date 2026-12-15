@@ -37,6 +37,10 @@ const messages = {
   uploading: '等待附件上传超时。未点击发送，请在官网核对草稿',
   busy: '网页仍在生成，请稍后再试',
   changed: '页面、会话或内容已变化，已停止操作',
+  threadChanged: '原会话地址已变化，请核对当前标签',
+  messageChanged: '本轮消息 ID 已变化或与旧消息重复，已停止读回',
+  echoMismatch: '多次核对后本轮提问回显仍与发送内容不匹配，请核对原页',
+  previousMismatch: '本轮提问前的回答与上一轮不匹配',
   extraMessages: '原会话的新增消息超过本轮的一问一答，已停止读回，请核对官网',
   occupied: '页面仍有旧消息，请回到空白新会话',
   pendingThread: '等待 ChatGPT 建立正式会话超时，请在官网核对已提交的消息',
@@ -64,10 +68,17 @@ const replyWait = {
   busy: '页面仍显示正在生成',
   previous: '页面仍停在上一条回答，未看到本轮提问，请滚到对话底部',
   prompt: '未识别到本次提问的完整回显',
+  noThread: '官网尚未显示正式会话地址',
+  noViewport: '未找到可安全滚动的聊天区域',
+  emptyList: '已尝试滚到底部，消息列表仍为空',
+  unmatchedRows: '页面已有正文或消息标记，但未识别出对话行',
+  rebound: '重新定位原页后仍未看到消息',
   alignment: '本次提问回显或回复顺序仍未匹配',
+  echoRetry: '本轮提问回显复核尚未匹配',
   window: '当前显示的消息无法唯一匹配本轮提问，请向上滚动加载前一轮',
   response: '未识别到本次回复',
   actions: '未识别到回复完成操作栏',
+  settling: '生成已停止，正文仍在核对',
   body: '未识别到回复正文',
   answer: '回复正文尚未稳定',
 };
@@ -355,30 +366,6 @@ export class ChatTab {
     throw error;
   }
 
-  async prepareNewChat() {
-    if (this.site === 'gemini' || this.requested !== '/' || this.used) return report('changed');
-    const result = await this.evaluate({op:'clearHome', until:Date.now()+1500});
-    if (result.status === 'ready' && this.phase === 'ready') return report('ready');
-    if (!['ready','cleared'].includes(result.status)) return report(result.status);
-    // Only clear once. Let the site finish removing attachments, then make
-    // sure the same empty editor remains stable before any prompt is sent.
-    const deadline = Date.now()+2000;
-    let empty = false;
-    for (;;) {
-      const probe = await this.evaluate({op:'probe'});
-      if (probe.status === 'ready' && probe.count === 0) {
-        if (empty) break;
-        empty = true;
-      } else if (empty || probe.status !== 'draft' || probe.kind !== 'file' || Date.now() >= deadline) {
-        return report(probe.status === 'ready' ? 'changed' : probe.status,probe.kind);
-      }
-      await wait(empty ? 350 : 150);
-    }
-    this.phase = 'ready';
-    this.count = 0;
-    return {status:'ready', message:'已清空输入框，新会话已就绪'};
-  }
-
   async confirmReady() {
     if (this.phase !== 'ready') this.fail('closed');
     const {status, count, kind} = await this.evaluate({op: 'probe'});
@@ -470,18 +457,34 @@ export class ChatTab {
     if (this.phase !== 'submitted' || !Number.isFinite(seconds) || seconds <= 0) this.fail('changed');
     await this.activateTurn();
     const deadline = Date.now() + seconds * 1000;
-    let candidate = null;
+    let candidate = null, echoSince;
     let waitingForChoice = false;
     let pendingThread = false;
-    let lastStage, lastHidden, lastFollowed;
+    let lastStage, lastHidden, lastFollowed, lastEcho, lastFrozen, nextReport=0;
     // A short final check is allowed for a complete message first seen within the budget.
     while (Date.now() <= deadline || (candidate && Date.now() < deadline + 1500)) {
-      const {status, text, count, links, layout, reason, observed, hidden, followed} = await this.readSample(280);
+      let sample = await this.readSample(280);
+      // Re-read the same bound document, including on a hidden page with
+      // throttled timers. Never re-submit or relax a thread/identity failure.
+      if (this.site==='chatgpt' && sample.status==='echoMismatch') {
+        echoSince ??= Date.now();
+        if (Date.now()-echoSince < 4000)
+          sample = {status:'waiting',reason:'echoRetry',hidden:sample.hidden};
+      } else {
+        echoSince = undefined;
+      }
+      const {status, text, count, links, layout, reason, observed, hidden, followed, echo, frozen} = sample;
       const stage = status === 'waiting' ? reason : status;
       if (Object.hasOwn(replyWait,stage) &&
-          (stage!==lastStage || lastHidden!==(hidden===true) || lastFollowed!==(followed===true))) {
-        onStage({stage,hidden:hidden===true,followed:followed===true});
+          (stage!==lastStage || lastEcho!==echo || lastFrozen!==frozen || lastHidden!==(hidden===true) || lastFollowed!==(followed===true) ||
+           Date.now()>=nextReport)) {
+        nextReport=Date.now()+15000;
+        onStage({stage,hidden:hidden===true,followed:followed===true,
+          ...(typeof this.page.emulated==='boolean' ? {emulated:this.page.emulated} : {}),
+          ...(this.site==='gemini' ? {echo:echo===true,frozen:frozen??null} : {})});
       }
+      lastEcho=echo;
+      lastFrozen=frozen;
       lastHidden = hidden === true;
       lastStage = stage;
       lastFollowed = followed === true;

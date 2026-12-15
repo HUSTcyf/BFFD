@@ -1429,11 +1429,13 @@ def run(
     mode: str = "adb",
     game: str = "",
     share_topic: bool = False,
-    stickers: bool = False,
+    stickers: bool | str = False,
 ) -> bool:
     from pc_browser import BrowserError, BrowserSession, PreflightError
     if mode not in ("browser", "adb"):
         raise ValueError("运行模式无效")
+    if type(stickers) is not bool and stickers != "gemini":
+        raise ValueError("斗图模式无效")
     if stickers and (mode != "browser" or game):
         raise ValueError("斗图仅用于 PC 网页普通对话")
     if game:
@@ -1459,7 +1461,7 @@ def run(
     if game:
         rec["game"] = game
     if stickers:
-        rec["stickers"] = True
+        rec["stickers"] = stickers
     _runs.add_message(rec, "user", topic, 0)
 
     status = "failed"
@@ -1478,7 +1480,7 @@ def run(
         if ok:
             status = "done"
         return ok
-    except BrowserError as e:
+    except (BrowserError, OSError) as e:
         if isinstance(e, PreflightError):
             rec["preflight_blocked"] = e.blocked
         print(f"  [browser] {e}")
@@ -1585,9 +1587,7 @@ def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
             last = rec["messages"][-1]
             agreed = auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:])
             reason = "converged" if agreed else "max_rounds" if last["round"] == limit else ""
-            sticker, files = sticker_service.prepare(rec, last["speaker"], last["round"], last["text"], forward=not reason)
-            if sticker:
-                last["sticker"] = sticker
+            files = sticker_service.prepare_turn(rec, driver, forward=not reason)
             if extra:
                 print(f"  [恢复] 已从官网核对并补回第 {last['round']} 轮，不重复发送。")
             if reason:
@@ -1686,11 +1686,11 @@ def _continue_conversation(driver, rec, a, b, closing, last_injected, first_roun
         reason = "converged" if decision.converged else "max_rounds" if r == max_rounds else ""
         # 一旦核对到完整正文，先落盘再转发。对端发送失败时也能从这一轮恢复。
         _runs.bind_driver(rec, driver)
-        sticker, files = sticker_service.prepare(rec,speaker,r,decision.text,forward=not reason)
-        _runs.add_message(rec, speaker, decision.text, r, sticker=sticker,
+        _runs.add_message(rec, speaker, decision.text, r, sticker_scene=decision.scene,
                           layout=getattr(driver, "layout", None) if pasted.startswith(decision.text) else None,
                           frames=getattr(driver, "frames", None) if pasted.startswith(decision.text) else None,
                           suggests_end=decision.suggests_end, end_reason=reason)
+        files = sticker_service.prepare_turn(rec, driver, forward=not reason)
         if reason:
             # 收尾和末轮只在发言端读取，没有对端草稿，也不再切 App。
             if decision.converged:
@@ -1733,7 +1733,7 @@ def main() -> None:
     if len(sys.argv) < 2 and not cfg.get("topic"):
         print(__doc__)
         print("用法: python duel.py <主题> [轮数] [deepseek|chatgpt] [adb|browser] [no-memory] [no-split] [no-converge]")
-        print("可选 share-topic、stickers（PC 网页）或 guess-model。省略的设置沿用 config.json，详见 docs/USAGE.md。")
+        print("可选 share-topic、stickers（本地）或 smart-stickers（Gemini 网页），游戏用 guess-model。")
         return
 
     # 命令行参数优先，没传的项退回 config.json。
@@ -1756,6 +1756,8 @@ def main() -> None:
             share_topic = True
         elif arg == "stickers":
             stickers = True
+        elif arg == "smart-stickers":
+            stickers = "gemini"
         elif arg in ("adb", "browser"):
             mode = arg
         elif arg in ("memory", "no-memory"):

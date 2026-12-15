@@ -42,6 +42,24 @@ async function existingPair(t, {different=false, extra=false} = {}) {
   return {local,pages,execute,resume,other,openSidebar};
 }
 
+test('智能斗图恢复只在发言端核对画面行，对端正文不含画面，核对保留收尾票',async t=>{
+  const {pages,execute,resume}=await existingPair(t);
+  const text='我想去读书。\n【表情：走起】';
+  const scene='【画面：鳍耳收拢，鲸尾已经悄悄夹好厚厚的精装书。】';
+  await pages.deepseek.locator('.ds-message > .ds-markdown').evaluate((el,msg)=>el.textContent=msg,text+'\n'+scene);
+  await pages.chatgpt.locator('.whitespace-pre-wrap').evaluate((el,msg)=>el.textContent=msg,
+    guestPrompt+'\n【表情：走起】');
+  const answer='我选图书馆。\n【表情：借到了】\n【画面：龙翼展开护住借书证。】';
+  await pages.chatgpt.locator('[data-message-author-role=assistant] > .markdown')
+    .evaluate((el,msg)=>el.textContent=msg,answer+'\n〔建议结束-G1A2B〕');
+  const plan={...resume,op:'sync',turns:[text],scenes:{0:scene}};
+  const result=await execute(plan);
+  assert.equal(result.extra,answer);
+  assert.equal(result.suggestsEnd,true);
+  await assert.rejects(execute({...plan,scenes:{0:'【画面：不一致】'}}),/不符/);
+  for (const page of Object.values(pages)) await assertSent(page);
+});
+
 // DeepSeek uses the same Markdown class in an unlabelled reasoning block and
 // in the public answer. The adjacent action row uses CSS icons, without SVG.
 function modernDeepSeekReply({icons = 7, inBody = false, primary = true, wrappers = 0} = {}) {
@@ -677,4 +695,19 @@ test('恢复核对后同一地址下正文改变，首条也不发送', async t 
     .evaluate(n=>n.textContent='在官网改写的答案');
   await assert.rejects(execute({op:'send',site:'deepseek',text:'禁止转发'}),/变化/);
   await assertSent(pages.deepseek);
+});
+
+test('首轮核对 · ChatGPT 连续 Markdown 网址自动包装后仍校验整个提问指纹',async t=>{
+  const {pages,execute}=await existingPair(t);
+  const topic='[榜单](https://a.example/)、[评分](https://b.example/)。';
+  const echo=String.raw`[榜单]\([https://a.example/)、\[评分\]](https://a.example/\)、[评分])\([https://b.example/)。](https://b.example/\)。)`;
+  const seed=t=>'【说话风格】简短\n【本轮主题】'+t+'\n请基于以上记忆，接着这个主题聊。\n【本次对话约定】〔建议结束-G1234〕';
+  const digest=s=>createHash('sha256').update(s.normalize('NFKC').replace(/\s+/gu,'')).digest('hex');
+  const cmd={op:'sync',starter:'chatgpt',topic,firstOnly:true,turns:[],pendingPrompt:digest(seed(topic))};
+  await pages.chatgpt.locator('.whitespace-pre-wrap').evaluate((el,text)=>el.textContent=text,
+    seed(echo).replace('简短','简\u200b\n短\ufeff').replace('G1234','G１２３４'));
+  await assert.rejects(execute({...cmd,pendingPrompt:digest(seed(topic)+'改动')}),/不匹配/);
+  const result=await execute(cmd);
+  assert.equal(result.extra,'我选图书馆。');
+  await assertSent(pages.chatgpt);
 });

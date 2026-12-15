@@ -70,6 +70,8 @@ class BrowserTests(BrowserCase):
         window.writer=io.StringIO()
         window.reader=io.StringIO(''.join(json.dumps(line)+"\n" for line in [
             {"progress":{"stage":"previous","hidden":True,"followed":True,"text":"私密文字"}},
+            {"progress":{"stage":"emptyList","hidden":True,"hasThread":True,"threadId":"私密地址"}},
+            {"progress":{"stage":"rebound","hidden":False,"hasThread":True}},
             {"progress":{"stage":"未知私密状态"}},{"progress":{"stage":"busy"}},
             {"ok":True,"text":"最终内容","thread":"a"*64}]))
         out=io.StringIO()
@@ -80,6 +82,8 @@ class BrowserTests(BrowserCase):
         self.assertTrue(json.loads(window.writer.getvalue())["reportStage"])
         self.assertIn("后台",out.getvalue())
         self.assertIn("定位到底部",out.getvalue())
+        self.assertRegex(out.getvalue(),r"后台 · \d+\.\ds · 已有会话地址 · 消息列表为空")
+        self.assertIn("重新定位原会话",out.getvalue())
         self.assertIn("官网正在生成",out.getvalue())
         self.assertNotIn("私密",out.getvalue())
         self.assertNotIn("最终内容",out.getvalue())
@@ -219,20 +223,17 @@ class BrowserTests(BrowserCase):
                 pc_browser.history_url("chatgpt", bad)
         self.assertEqual(pc_browser.checked_histories({k: v + "/?private=1#frag" for k, v in LINKS.items()}), LINKS)
 
-    def test_login_only_opens_official_sites_in_own_profile(self):
-        sites = [(key, home + "/", pc_browser.PROFILE) for key, (_, home, _) in pc_browser.SITES.items()]
-        sites.append(("gemini", "https://gemini.google.com/app", pc_browser.PROFILE))
-        with patch.object(pc_browser, "chrome_path", return_value="chrome"), \
-                patch.object(pc_browser, "BrowserSession", side_effect=AssertionError("登录不接管 Chrome")), \
-                patch.object(pc_browser.subprocess, "Popen") as popen:
-            for key, url, profile in sites:
-                pc_browser.open_login(key)
-                argv = popen.call_args.args[0]
-                self.assertIn("--user-data-dir=" + str(profile), argv)
-                self.assertEqual(argv[-1], url)
-                self.assertNotRegex(" ".join(argv), "remote-debugging|automation|headless")
+    def test_disconnected_login_and_history_use_paired_tab_selection(self):
+        with patch.object(pc_browser, "BrowserSession") as sessions, patch.object(pc_browser, "_launch") as launch:
+            window = sessions.return_value.__enter__.return_value
+            for site in ("deepseek", "chatgpt", "gemini"):
+                pc_browser.open_login(site)
+                window.login.assert_called_with(site)
             self.assertRaises(ValueError, pc_browser.open_login, "https://example.org")
-            self.assertEqual(popen.call_count, 3)
+            pc_browser.open_thread(None, "chatgpt", "original")
+            window.connect.assert_called_once()
+            window.request.assert_called_once_with("viewThread", site="chatgpt", id="original")
+            launch.assert_not_called()
 
     def test_extensions_setup_opens_local_instructions_in_the_shared_profile(self):
         with patch.object(pc_browser, "chrome_path", return_value="chrome"), \
@@ -324,6 +325,11 @@ class BrowserServerTests(BrowserCase):
         with patch.object(server,"start_job",return_value={"ok":True}) as start:
             self.call("/api/start",{"topic":"清早", "stickers":True})
             self.assertIn("stickers",start.call_args.args[0])
+            self.call("/api/start",{"topic":"清早", "stickers":"gemini"})
+            self.assertIn("smart-stickers",start.call_args.args[0])
+            self.assertNotIn("stickers",start.call_args.args[0])
+            self.call("/api/start",{"topic":"清早","stickers":"yes"},expected=400)
+            self.call("/api/start",{"game":"guess_model","stickers":"gemini"},expected=400)
             self.call("/api/start",{"topic":"清早"})
             self.assertNotIn("stickers",start.call_args.args[0])
             self.call("/api/start",{"topic":"清早","stickers":1},expected=400)

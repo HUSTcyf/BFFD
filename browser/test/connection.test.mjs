@@ -275,7 +275,7 @@ async function newPair(t) {
   return {local,run,pages};
 }
 
-test('开始新局清空两站输入框和待发附件，检查连接只读，旧内容绝不混入新题', async t=>{
+test('开始新局保留两站输入框和待发附件，检查连接只读，旧内容绝不混入新题', async t=>{
   const {local,run,pages} = await newPair(t);
   for (const [site,page] of Object.entries(pages)) {
     await page.locator('textarea,[contenteditable]').fill('未发送内容 '+site);
@@ -299,16 +299,13 @@ test('开始新局清空两站输入框和待发附件，检查连接只读，�
   const {sites}=await run({op:'open',newRun:true});
   assert.equal(local.pages().length,2);
   for(const [site,page] of Object.entries(pages)) {
-    assert.equal(sites[site].status,'ready');
-    assert.match(sites[site].message,/已清空/);
-    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(),0);
-    assert.equal(await page.locator('input[type=file]').evaluate(n=>n.files.length),0);
-    assert.equal(await page.locator('textarea,[contenteditable]').evaluate(n=>n.value || n.textContent),'');
+    assert.equal(sites[site].status,'draft');
+    assert.equal(await page.locator('[data-testid="attachment-chip"]').count(),1);
+    assert.equal(await page.locator('input[type=file]').evaluate(n=>n.files.length),1);
+    assert.equal(await page.locator('textarea,[contenteditable]').evaluate(n=>n.value || n.textContent),'未发送内容 '+site);
     await assertSent(page);
   }
-  await run({op:'send',site:'deepseek',text:'只发新题'});
-  await assertSent(pages.deepseek, '只发新题');
-  await assertSent(pages.chatgpt);
+  await assert.rejects(run({op:'send',site:'deepseek',text:'只发新题'}),/未就绪/);
 });
 
 test('开始新局时已有聊天另开空白页，原会话、原草稿和历史检查都不改动', async t=>{
@@ -348,7 +345,7 @@ test('开始新局若官网仍显示首页地址但有旧消息，换新标签�
   await assertSent(pages.chatgpt);
 });
 
-test('开始新局若附件无法安全移除或清空后再次出现文字，则两边都不发送', async t=>{
+test('开始新局若存在附件或文字，则两边都不发送', async t=>{
   const {run,pages}=await newPair(t);
   const gpt=pages.chatgpt;
   await gpt.locator('form').evaluate(form=>form.insertAdjacentHTML('beforeend','<span data-testid="attachment-chip">未识别的附件</span>'));
@@ -360,12 +357,9 @@ test('开始新局若附件无法安全移除或清空后再次出现文字，�
   await check();
   await gpt.locator('[data-testid="attachment-chip"]').evaluate(el=>el.remove());
   const box=gpt.locator('[contenteditable]');
-  await box.fill('待清理');
-  await box.evaluate(el=>el.addEventListener('input',()=>{
-    if(!el.textContent.trim()) setTimeout(()=>el.textContent='新输入的内容',80);
-  }));
+  await box.fill('待保留');
   await check();
-  assert.equal(await box.innerText(),'新输入的内容');
+  assert.equal(await box.innerText(),'待保留');
   for (const p of Object.values(pages)) await assertSent(p);
 });
 
