@@ -10,6 +10,14 @@
 - 执行 `npm ci --prefix browser` 后，许可证、声明和所含第三方组件清单分别位于 `browser/node_modules/playwright-core/` 的 `LICENSE`、`NOTICE` 和 `ThirdPartyNotices.txt`。
 - Google Chrome 由使用者自行安装。仓库不分发 Chrome、网站服务、账号或登录资料。
 
+## 控制台排版
+
+- [markdown-it 15.0.3](https://www.npmjs.com/package/markdown-it/v/15.0.3) 采用 MIT 许可。仓库包含[浏览器版本](web/vendor/markdown-it.min.js)和[许可全文](web/vendor/LICENSE.markdown-it)。
+- [markdown-it-cjk-friendly 3.0.0](https://github.com/tats-u/markdown-cjk-friendly/tree/main/packages/markdown-it-cjk-friendly) 负责中日韩文字及标点旁的强调标记。[浏览器构建](web/vendor/markdown-it-cjk-friendly.min.js)包含 [get-east-asian-width 1.7.0](https://github.com/sindresorhus/get-east-asian-width)。两者均采用 MIT 许可，随附[插件许可](web/vendor/LICENSE.markdown-it-cjk-friendly)和[字符宽度库许可](web/vendor/LICENSE.get-east-asian-width)。
+- [KaTeX 0.19.1](https://github.com/KaTeX/KaTeX) 用于公式排版，随附[本地构建](web/vendor/markdown-math.min.js)、[样式](web/vendor/katex.min.css)、[WOFF2 字体](web/vendor/fonts/)和 [MIT 许可](web/vendor/LICENSE.katex)。
+- [Markdown It Plugins](https://mdit-plugins.github.io/katex.html) 提供数学分隔符识别。构建中包含 `@mdit/plugin-katex` 1.2.1、`@mdit/plugin-tex` 1.3.0 和 `@mdit/helper` 1.2.1，分别随附 [KaTeX 插件](web/vendor/LICENSE.mdit-plugin-katex)、[TeX 插件](web/vendor/LICENSE.mdit-plugin-tex)和[辅助库](web/vendor/LICENSE.mdit-helper)的 MIT 许可。
+- [esbuild](https://github.com/evanw/esbuild) 仅用于开发时打包，采用 MIT 许可。版本与完整性值见 [browser/package-lock.json](browser/package-lock.json)。
+
 ## 本地表情渲染
 
 - [MemeCrafters/meme-generator-rs](https://github.com/MemeCrafters/meme-generator-rs/tree/v0.2.3) 及 Node 绑定 `@memecrafters/meme-generator` 0.2.3 采用 [MIT 许可](https://github.com/MemeCrafters/meme-generator-rs/blob/v0.2.3/LICENSE)，Copyright (c) 2021 MeetWq。对应的[许可全文](browser/stickers/LICENSE.meme-generator-rs)随项目保留。平台原生依赖及完整性值见 [package-lock.json](browser/package-lock.json)。

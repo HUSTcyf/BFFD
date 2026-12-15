@@ -107,12 +107,14 @@ def _review_once(record_id: str, sink: list):
     record = runs.get(record_id)
     if not record or record.get("status") != "done" or "review" in record:
         return
+    thread_id = None
     try:
         prompt = gemini.review_prompt(record)
         with _job_lock:
             window = _visible_session()
         sink.append("  [Gemini] 对话已结束，正在生成本局点评")
-        review = {"status": "done", "text": gemini.review(window, prompt)}
+        text, thread_id = gemini.review(window, prompt)
+        review = {"status": "done", "text": text}
         sticker, _ = stickers.prepare(record,"gemini","review",review["text"],forward=False)
         if sticker:
             review["sticker"] = sticker
@@ -120,7 +122,7 @@ def _review_once(record_id: str, sink: list):
         review = {"status": "failed", "error": str(exc)}
     except Exception:
         review = {"status": "failed", "error": "Gemini 点评中断，未自动重发"}
-    runs.save_review(record, review)
+    runs.save_review(record, review, thread_id)
     sink.append("  [Gemini] " + review.get("error", "点评已保存"))
     with _job_lock:
         _cat["site"] = ({"status": "ready", "message": "上次点评成功"} if review["status"] == "done"
@@ -439,7 +441,7 @@ def sync_history(body: dict) -> tuple[dict, int]:
             site = plan["starter"]
             if plan["turns"] or plan["threads"]:
                 raise ValueError("只有未绑定的首轮核对可指定原会话链接")
-            # 仅用网址摘要缩小已打开标签的范围，不导航，也不把网址写入历史。
+            # 输入的地址只用来筛选，正式 ID 由已核对的官网页面返回。
             link = pc_browser.history_url(site,body["first_url"])
             plan["threads"] = {site:hashlib.sha256(link.encode()).hexdigest()}
         window = _browser_window
@@ -451,8 +453,38 @@ def sync_history(body: dict) -> tuple[dict, int]:
         if "first_url" in body and checked.get("threads") != plan["threads"]:
             raise ValueError("官网标签与指定的原会话链接不符")
         number = runs.sync_verified(record, checked.get("extra"), checked.get("threads"),
+                                    thread_ids=checked.get("threadIds"),
                                     suggests_end=checked.get("suggestsEnd") is True)
         return {"ok":True, "recovered":number}, 200
+    except OSError as exc:
+        raise ValueError("本地历史备份或写入失败，保留原记录") from exc
+    finally:
+        with _job_lock:
+            _checking = False
+
+
+def history_action(action: str, body: dict) -> tuple[dict, int]:
+    """只接收本地历史的版本和站点，所有地址和正文来自服务器保存的记录。"""
+    global _checking
+    expected = {"id","revision","site"} if action == "open" else {"id","revision"}
+    if set(body) != expected:
+        raise ValueError("历史参数无效")
+    with _job_lock:
+        if _busy():
+            return {"ok":False, "error":"请先等待当前任务结束"}, 409
+        record = runs.history_version(body["id"], body["revision"])
+        window = _browser_window
+        if action == "refresh" and (not window or not window.active() or config.get("mode") != "browser"):
+            return {"ok":False, "error":"请在 PC 网页模式连接 BFFD 扩展后再更新排版"}, 409
+        _checking = True
+    try:
+        if action == "open":
+            site = body["site"]
+            if not isinstance(site, str) or not (thread_id := runs.checked_ids(record).get(site)):
+                raise ValueError("这条历史尚未关联该站的原会话")
+            pc_browser.open_thread(window, site, thread_id)
+            return {"ok":True}, 200
+        return {"ok":True, **runs.refresh_display(record, window)}, 200
     except OSError as exc:
         raise ValueError("本地历史备份或写入失败，保留原记录") from exc
     finally:
@@ -569,6 +601,7 @@ class Handler(BaseHTTPRequestHandler):
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".svg": "image/svg+xml",
+        ".woff2": "font/woff2",
     }
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
@@ -740,6 +773,9 @@ class Handler(BaseHTTPRequestHandler):
 
             elif path == "/api/runs/sync":
                 self._json(*sync_history(body))
+
+            elif path in ("/api/runs/open", "/api/runs/refresh"):
+                self._json(*history_action(path.rsplit("/",1)[-1], body))
 
             elif path == "/api/runs/delete":
                 self._json(*delete_history(body))

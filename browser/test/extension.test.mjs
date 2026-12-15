@@ -34,7 +34,7 @@ async function connectedWindow(t) {
     assert.equal(line.done,false,'驱动应保持连接');
     return JSON.parse(line.value);
   };
-  async function cmd(op,args={},expectOk=true) {
+  async function cmd(op,args={},expectOk=true,events=[]) {
     proc.stdin.write(JSON.stringify({op,...args})+'\n');
     let result=await next();
     if (result.connect) {
@@ -43,7 +43,10 @@ async function connectedWindow(t) {
       await page.goto(result.connect).catch(e=>{ if(!page.isClosed())throw e; });
       result=await next();
     }
-    while(result.progress) result=await next();
+    while(result.progress) {
+      events.push(result.progress);
+      result=await next();
+    }
     assert.equal(result.ok,expectOk,result.error || op);
     return result;
   }
@@ -56,8 +59,122 @@ async function connectedWindow(t) {
     const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
     return tab?.url && new URL(tab.url).hostname;
   });
-  return {ctx,tab,whale,proc,cmd,active};
+  return {ctx,tab,whale,proc,cmd,active,worker};
 }
+
+test('真实扩展 · 自动轮次只切内部标签，最小化时能读到新问答，读不到也不弹出窗口或重发', {
+  skip:!executablePath,timeout:30000,
+},async t=>{
+  const {tab,worker,cmd,active}=await connectedWindow(t);
+  const changeWindow=state=>worker.evaluate(async state=>{
+    const {id}=await chrome.windows.getLastFocused();
+    if (state) await chrome.windows.update(id,{state});
+    return (await chrome.windows.get(id)).state;
+  },state);
+  const site='chatgpt';
+  const first='后台能直接读到', second='页面尚未渲染';
+  await worker.evaluate(()=>{
+    const update=chrome.windows.update.bind(chrome.windows);
+    globalThis.focusAttempts=0;
+    chrome.windows.update=(id,options,...args)=>{
+      if (options.focused || options.state==='normal') globalThis.focusAttempts++;
+      return update(id,options,...args);
+    };
+  });
+  assert.equal(await changeWindow('minimized'),'minimized');
+  await cmd('send',{site,text:first});
+  assert.equal((await cmd('read',{site,timeout:6})).text,'第1条完整回复，来自ChatGPT');
+  assert.equal(await active(),'chatgpt.com');
+  assert.equal(await changeWindow(),'minimized');
+  await cmd('send',{site:'deepseek',text:'后台标签接力'});
+  assert.equal((await cmd('read',{site:'deepseek',timeout:6})).text,'第1条完整回复，来自DeepSeek');
+  assert.equal(await active(),'chat.deepseek.com');
+  assert.equal(await changeWindow(),'minimized');
+  await cmd('send',{site,text:second});
+  // Headless Chrome exposes the window state, but does not hide its document.
+  // Model a site that defers rendering the new pair until the window is shown.
+  await tab.evaluate(()=>{
+    for (const row of document.querySelectorAll('main article:nth-last-child(-n+2)')) row.hidden=true;
+  });
+  const stopped=await cmd('read',{site,timeout:2},false);
+  assert.match(stopped.error,/时限.*不会自动重发/);
+  assert.equal(await changeWindow(),'minimized');
+  assert.equal(await active(),'chatgpt.com');
+  assert.equal(await worker.evaluate(()=>globalThis.focusAttempts),0);
+  assert.deepEqual(await tab.evaluate(()=>window.submitted),[first,second]);
+});
+
+test('真实扩展 · 旧消息停在视口，滚到底部后按本地轮次自动复制并防止重复提交', {
+  skip:!executablePath,timeout:35000,
+},async t=>{
+  const {tab,whale,worker,cmd,active}=await connectedWindow(t);
+  const topic='短句测试',site='chatgpt';
+  const send=async (site,text)=>{
+    await cmd('send',{site,text});
+    return cmd('read',{site,timeout:5});
+  };
+  const first=await send('chatgpt',topic);
+  const second=await send('deepseek',first.text);
+  const plan={starter:site,threads:{chatgpt:first.thread,deepseek:second.thread},
+    topic,turns:[first.text,second.text],latest:true};
+  const win=await worker.evaluate(async()=>{
+    const {id}=await chrome.windows.getLastFocused();
+    await chrome.windows.update(id,{state:'minimized'});
+    return id;
+  });
+  const submitting=[];
+  await cmd('send',{site,text:second.text,reportSubmit:true},true,submitting);
+  assert.deepEqual(submitting,[{stage:'submitting'}]);
+  await tab.evaluate(()=>{
+    const main=document.querySelector('main');
+    const tail=[...main.children].slice(-2);
+    for(const el of tail) el.remove();
+    main.style.cssText='height:180px;overflow-y:auto;overflow-anchor:none';
+    for (const row of main.children) row.style.height='400px';
+    main.addEventListener('scroll',()=>{
+      if (main.scrollTop+main.clientHeight>=main.scrollHeight-1) main.append(...tail);
+    },{once:true});
+  });
+  const events=[];
+  const third=await cmd('read',{site,timeout:6,reportStage:true},true,events);
+  assert.equal(third.text,'第2条完整回复，来自ChatGPT');
+  assert.ok(events.some(e=>e.followed && e.stage==='previous'));
+  assert.equal(events.at(-1).stage,'answer');
+  assert.doesNotMatch(JSON.stringify(events),/完整回复|短句测试/);
+  assert.equal(await active(),'chatgpt.com');
+  assert.equal(await worker.evaluate(async id=>(await chrome.windows.get(id)).state,win),'minimized');
+  // Only the pair at the end survives. Sync once, then check a stale view.
+  await tab.evaluate(()=>document.querySelector('main article:first-child').remove());
+  assert.equal((await cmd('sync',{...plan,awaitingReply:true})).extra,third.text);
+  const saved={...plan,turns:[...plan.turns,third.text]};
+  assert.match((await cmd('resume',{...saved,awaitingReply:true},false)).error,/已提交/);
+  assert.equal((await cmd('resume',saved)).extra,'');
+  assert.match((await send('deepseek',third.text)).text,/第2条完整回复/);
+  assert.deepEqual(await tab.evaluate(()=>window.submitted),[topic,second.text]);
+  assert.deepEqual(await whale.evaluate(()=>window.submitted),[first.text,third.text]);
+});
+
+test('真实扩展 · 旧正文多出空白时，来源编号仍精确映射，原页和草稿保持不变', {
+  skip:!executablePath,timeout:20000,
+},async t=>{
+  const {whale,cmd,ctx}=await connectedWindow(t);
+  const link='https://chat.deepseek.com/a/chat/s/old';
+  await whale.goto(link);
+  await whale.locator('textarea').fill('保留的草稿');
+  await whale.locator('main .ds-markdown:not(details *)').evaluate(el=>{
+    el.innerHTML='🐟参考<a class="ds-markdown-cite" href="https://example.org/ref">-4</a>。';
+  });
+  const text='🐟参考 \n-4  。';
+  const key=createHash('sha256').update(link).digest('hex');
+  const result=await cmd('archive',{threads:{deepseek:key},texts:{deepseek:[text]}});
+  assert.deepEqual(result.threadIds,{deepseek:'old'});
+  assert.equal(result.displays.deepseek.length,1);
+  const {layout}=result.displays.deepseek[0];
+  assert.deepEqual(layout,[['cite',text.indexOf('-4'),text.indexOf('-4')+2,'https://example.org/ref','']]);
+  assert.equal(await whale.locator('textarea').inputValue(),'保留的草稿');
+  assert.deepEqual(await whale.evaluate(()=>window.submitted),[]);
+  assert.equal(ctx.pages().length,2);
+});
 
 test('真实扩展 · 只对点击前确认的附件拦截返回未发送标记，不包含草稿或文件', {
   skip:!executablePath,timeout:25000
@@ -66,7 +183,9 @@ test('真实扩展 · 只对点击前确认的附件拦截返回未发送标记�
   await tab.evaluate(installMockUploads);
   await tab.locator('input[type=file]').evaluate(el=>el.after(el.cloneNode()));
   const file={name:'private-sticker.png',type:'image/png',data:'iVBORw0KGgo='};
-  const result=await cmd('send',{site:'chatgpt',attachments:[file],text:'私有正文'},false);
+  const events=[];
+  const result=await cmd('send',{site:'chatgpt',attachments:[file],text:'私有正文',reportSubmit:true},false,events);
+  assert.deepEqual(events,[]);
   assert.equal(result.uploadBlocked,true);
   assert.match(result.error,/多个.*附件入口/);
   assert.doesNotMatch(JSON.stringify(result),/private-sticker|私有正文|iVBOR/);
@@ -155,16 +274,37 @@ for (const starter of ['deepseek','chatgpt']) {
     let text='接力测试', site=starter;
     for(let turn=1;turn<=10;turn++){
       const peer=other(site);
+      if (site==='deepseek' && turn===10) {
+        // Older history mounts again between the last read and the next send.
+        await whale.evaluate(()=>document.querySelector('main').prepend(...window.earlier));
+      }
       sent[site].push(text);
       await cmd('send',{site,text});
       assert.equal(await active(),hosts[site],'第 '+turn+' 轮提交时应激活发言方');
       if (site==='deepseek') {
-        await whale.evaluate(()=>{
+        await whale.evaluate(turn=>{
           const reply=document.querySelector('main section:last-child .ds-message');
           const wrapper=document.createElement('div');
           reply.replaceWith(wrapper);
           wrapper.append(reply);
+          // With ChatGPT as starter, reproduce 4 -> 3 rows on turn 4, then
+          // virtualize the same list again as more replies arrive.
+          if ([4,6,8].includes(turn)) {
+            const main=document.querySelector('main');
+            window.earlier ??= [];
+            while (main.childElementCount > (turn===6 ? 2 : 3)) {
+              window.earlier.push(main.firstElementChild);
+              main.firstElementChild.remove();
+            }
+          }
+        },turn);
+      } else if (turn>=5) {
+        // ChatGPT can keep exactly two pairs while mounting the newest one.
+        await tab.evaluate(()=>{
+          const main=document.querySelector('main');
+          while (main.childElementCount>4) main.firstElementChild.remove();
         });
+        assert.equal(await tab.locator('main article').count(),4);
       }
       if (turn===2 || turn===5) {
         await pages[peer].bringToFront();

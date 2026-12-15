@@ -84,7 +84,8 @@ test('保留 DeepSeek 的表情草稿，核对两站与旧约定，手动继续�
     await assertSent(ds);
   }
   const result=await execute({...plan,op:'sync'});
-  assert.deepEqual(result,{threads,extra:'',suggestsEnd:false});
+  assert.deepEqual(result,{threads,threadIds:{deepseek:ds.url().split('/').at(-1),chatgpt:gpt.url().split('/').at(-1)},
+    extra:'',suggestsEnd:false});
   await assert.rejects(execute(send),/未就绪/);
   assert.equal(await ds.locator('textarea').inputValue(),text);
   assert.equal(await ds.evaluate(()=>window.fileChanges),0);
@@ -149,7 +150,8 @@ for (const starter of ['deepseek','chatgpt']) {
     local.on('page',()=>nav.push('new'));
     await assert.rejects(execute({...opening,op:'resume'}),/首轮/);
     const found=await execute({...opening,op:'sync'});
-    assert.deepEqual(found,{extra:answer,threads:{[starter]:threadKey(starter,first.url())},suggestsEnd:true});
+    assert.deepEqual(found,{extra:answer,threads:{[starter]:threadKey(starter,first.url())},
+      threadIds:{[starter]:'first'},suggestsEnd:true});
     await assert.rejects(execute({op:'send',site:other,text:'不得偷跑'}),/未就绪/);
     const ready={...opening,threads:found.threads,turns:[answer]};
     assert.equal((await execute({...ready,op:'sync'})).extra,'');
@@ -454,6 +456,151 @@ test('原会话最后一条回复操作栏稍晚出现时只等待原页，不�
   const result = await execute(resume);
   assert.equal(result.extra,'我选图书馆。');
   await assertSent(pages.deepseek);
+});
+
+// ChatGPT may keep two complete pairs even though one old pair disappeared
+// and one new pair arrived. Every earlier public answer must still be visible
+// in the opposite thread, with its topic and exact forwarded text.
+async function clippedChatGpt(t) {
+  const {execute,pages,resume}=await existingPair(t);
+  const threads=Object.fromEntries(Object.entries(pages).map(([site,page])=>[site,threadKey(site,page.url())]));
+  const topic=resume.topic;
+  const turns=['先定地点。','去图书馆。','好，周六呢？','周六开门。'];
+  const opening='【本轮主题】'+topic+'\n\n【本次对话约定】〔建议结束-DABCD〕\n\n【对方发言】\n'+turns[0];
+  const fifth='【恢复对话】\n\n【本轮主题】'+topic+'\n\n【本次对话约定】〔建议结束-GCD12〕\n\n【对方发言】\n'+turns[3];
+  const extra='那就周六去。';
+  for (const [site,items] of Object.entries({
+    deepseek:[[opening,turns[1]],[turns[2],turns[3]]],
+    chatgpt:[[turns[1],turns[2]],[fifth,extra]],
+  })) {
+    await pages[site].evaluate(items=>{
+      const main=document.querySelector('main');
+      main.innerHTML+=main.innerHTML;
+      items.forEach(([q,a],i)=>{
+        main.children[i*2].querySelector('.ds-user-message,.whitespace-pre-wrap').textContent=q;
+        main.children[i*2+1].querySelector('.ds-message > .ds-markdown,[data-message-author-role] > .markdown').textContent=a;
+      });
+    },items);
+  }
+  return {execute,pages,extra,plan:{op:'sync',starter:'chatgpt',threads,topic,turns}};
+}
+
+test('最新问答同时匹配上一轮和新一轮时不补回、不重发',async t=>{
+  const {execute,pages,resume}=await existingPair(t);
+  const threads = Object.fromEntries(Object.entries(pages).map(([site,page])=>[site,threadKey(site,page.url())]));
+  await pages.deepseek.locator('.ds-user-message').evaluate((el,q)=>el.textContent=q,resume.topic);
+  await pages.chatgpt.locator('[data-message-author-role=assistant] > .markdown')
+    .evaluate((el,a)=>el.textContent=a,resume.topic);
+  const cmd = {...resume,threads,latest:true,turns:[...resume.turns,resume.topic]};
+  await assert.rejects(execute(cmd),/无法确认是否有新回答/);
+  for (const page of Object.values(pages)) await assertSent(page);
+});
+
+test('已绑定的原会话按本地轮次核对最新问答，双站都只剩尾部仍补回第 7 轮',async t=>{
+  const {execute,pages,plan,extra}=await clippedChatGpt(t);
+  const sixth='第六轮完整正文',seventh='第七轮完整正文';
+  plan.turns.push(extra,sixth);
+  const prompt='【恢复对话】\n【本轮主题】'+plan.topic+'\n【本次对话约定】〔建议结束-G1234〕\n【对方发言】\n'+sixth;
+  for(const [site,q,a] of [['deepseek',extra,sixth],['chatgpt',prompt,seventh]]) {
+    await pages[site].evaluate(({q,a})=>{
+      const main=document.querySelector('main');
+      const [user,assistant]=Array.from(main.children).slice(-2).map(el=>el.cloneNode(true));
+      user.querySelector('.ds-user-message,.whitespace-pre-wrap').textContent=q;
+      assistant.querySelector('.ds-message > .ds-markdown,[data-message-author-role] > .markdown').textContent=a;
+      main.append(user,assistant);
+      if (document.querySelector('textarea')) while(main.childElementCount>3) main.firstElementChild.remove();
+    },{q,a});
+  }
+  const verified={...plan,latest:true,awaitingReply:true};
+  assert.equal((await execute(verified)).extra,seventh);
+  const saved={...plan,latest:true,turns:[...plan.turns,seventh]};
+  assert.equal((await execute(saved)).extra,'');
+  await assert.rejects(execute({...saved,op:'resume',awaitingReply:true}),/已提交/);
+  await assert.rejects(execute({...verified,pendingPrompt:'0'.repeat(64)}),/不匹配/);
+  await assert.rejects(execute({...verified,turns:[...plan.turns.slice(0,-1),'别的内容']}),/不匹配|不符/);
+  await assert.rejects(execute({...verified,threads:{chatgpt:plan.threads.chatgpt}}));
+  await assert.rejects(execute({op:'send',site:'deepseek',text:'不能重复'}),/未就绪/);
+  assert.equal((await execute({...saved,op:'resume'})).extra,'');
+  await execute({op:'send',site:'deepseek',text:seventh});
+  assert.match((await execute({op:'read',site:'deepseek',timeout:4})).text,/完整回复/);
+  await assertSent(pages.chatgpt);
+  await assertSent(pages.deepseek,seventh);
+});
+
+test('聊天历史仅剩第 3、5 轮，双站原页唯一匹配才补第 5 轮，复核不重复',async t=>{
+  const {execute,pages,plan,extra}=await clippedChatGpt(t);
+  assert.equal((await execute(plan)).extra,extra);
+  const saved={...plan,turns:[...plan.turns,extra]};
+  assert.equal((await execute(saved)).extra,'');
+  assert.equal((await execute({...saved,op:'resume'})).extra,'');
+  for (const page of Object.values(pages)) await assertSent(page);
+  await execute({op:'send',site:'deepseek',text:extra});
+  await assertSent(pages.deepseek,extra);
+  await assertSent(pages.chatgpt);
+});
+
+test('聊天历史缺前缀时拒绝缺少原页标识、原题冲突、旧回答或转发正文不符',async t=>{
+  const {execute,pages,plan}=await clippedChatGpt(t);
+  await assert.rejects(execute({...plan,threads:{}}));
+  await assert.rejects(execute({...plan,threads:{chatgpt:plan.threads.chatgpt}}));
+  await assert.rejects(execute({...plan,topic:'另一场'}));
+  for (const i of [0,1,2,3]) {
+    const turns=plan.turns.slice();
+    turns[i]='内容已变';
+    await assert.rejects(execute({...plan,turns}));
+  }
+  await pages.deepseek.locator('.ds-user-message').first().evaluate((el,text)=>el.textContent=text,plan.turns[0]);
+  await assert.rejects(execute(plan));
+  for (const page of Object.values(pages)) await assertSent(page);
+});
+
+async function clippedHistory(t, mode) {
+  const {execute,pages,resume}=await existingPair(t);
+  const threads=Object.fromEntries(Object.entries(pages).map(([site,page])=>[site,threadKey(site,page.url())]));
+  await pages.deepseek.evaluate(mode=>{
+    const main=document.querySelector('main');
+    const first=main.firstElementChild;
+    const question=first.cloneNode(true), answer=main.lastElementChild.cloneNode(true);
+    question.querySelector('.ds-user-message').textContent='我选图书馆。';
+    answer.querySelector('.ds-message > .ds-markdown').textContent='那就去图书馆。';
+    main.append(question,answer);
+    first.remove();
+    main.style.cssText='height:100px;overflow-y:auto;overflow-anchor:none';
+    for (const el of main.children) el.style.minHeight='120px';
+    main.scrollTop=main.scrollHeight;
+    const start=main.scrollTop;
+    window.moves=0;
+    main.addEventListener('scroll',()=>{
+      if (main.scrollTop>=start) return;
+      window.moves++;
+      if (mode==='stuck') return;
+      main.prepend(first);
+      if (mode==='changed') answer.querySelector('.ds-message > .ds-markdown').textContent='改过的正文';
+    });
+  },mode);
+  const plan={...resume,op:'sync',threads,turns:[...resume.turns,'我选图书馆。']};
+  return {execute,pages,plan};
+}
+
+test('核对已锁定的 DeepSeek 原页时只向上加载一次，完整核对后只补缺失的一轮',async t=>{
+  const {execute,pages,plan}=await clippedHistory(t);
+  await assert.rejects(execute({...plan,threads:{}}),/未配对/);
+  assert.equal(await pages.deepseek.evaluate(()=>window.moves),0);
+  const {extra}=await execute(plan);
+  assert.equal(extra,'那就去图书馆。');
+  assert.equal((await execute({...plan,op:'resume',turns:[...plan.turns,extra]})).extra,'');
+  assert.equal(await pages.deepseek.evaluate(()=>window.moves),1);
+  for (const page of Object.values(pages)) await assertSent(page);
+});
+
+test('DeepSeek 加载前文后末轮被替换或仍不完整，禁止补回或继续',async t=>{
+  for (const mode of ['changed','stuck']) {
+    const {execute,pages,plan}=await clippedHistory(t,mode);
+    await assert.rejects(execute(plan),mode==='changed'?/变化/:/向上滚动/);
+    assert.equal(await pages.deepseek.evaluate(()=>window.moves),1);
+    await assert.rejects(execute({op:'send',site:'chatgpt',text:'不要发'}));
+    for (const page of Object.values(pages)) await assertSent(page);
+  }
 });
 
 test('恢复区分缺失的回复、空的提问和官网报错，提示中不含原文', async t => {

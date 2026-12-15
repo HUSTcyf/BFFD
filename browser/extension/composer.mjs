@@ -1,5 +1,5 @@
-// Bound to one document in the extension’s isolated world. No clipboard, timers or delayed clicks.
-export function bindComposer({ site, home, path, prefix, binding }) {
+// Bound to one document in the extension's isolated world. No clipboard or delayed clicks.
+export function bindComposer({ site, home, path, prefix, binding, archive }) {
   const gpt = site === 'chatgpt';
   const query = (selector, parent = document) => Array.from(parent.querySelectorAll(selector));
   const unique = items => items.length === 1 ? items[0] : null;
@@ -36,10 +36,11 @@ export function bindComposer({ site, home, path, prefix, binding }) {
     const ids = el.dataset.chatgptSearchMessageIds.split(/[\s,\[\]"]+/).filter(Boolean);
     return new Set(ids).size === 1;
   });
+  const explicitUser = row => row.matches('.ds-user-message,[data-role="user"]') || !!row.querySelector('.ds-user-message');
   const byUser = row => {
     if (gpt) return row.dataset.messageAuthorRole === 'user' ||
       row.dataset.chatgptSearchUnitKey?.endsWith(':user');
-    if (row.matches('.ds-user-message,[data-role="user"]') || row.querySelector('.ds-user-message')) return true;
+    if (explicitUser(row)) return true;
     return !row.matches(finalBody + ',[data-role="assistant"]') &&
       !row.querySelector(finalBody + ',' + markdown + ',' + thought);
   };
@@ -131,13 +132,278 @@ export function bindComposer({ site, home, path, prefix, binding }) {
       inputType:text ? 'insertText' : 'deleteContentBackward',data:text || null}));
   }
 
-  function plain(node, reply) {
+  // The DOM references stay in this isolated document. The local worker
+  // can request a snapshot only after verifying a completed answer.
+  let capture;
+  function remember(reply, nodes, legacy=false) {
+    const layout=[];
+    capture={reply,legacy,targets:[],groups:[],inlines:new Map(),parts:[],tracks:[],cites:[]};
+    const text=answerText(nodes,layout,legacy);
+    capture.text=text;
+    // Some widgets split the labels and tracks across separate Markdown
+    // roots. Use their actual common ancestor within this one reply.
+    if (capture.parts.length>1 && capture.tracks.length>1) {
+      const seen=new Set();
+      for (const track of capture.tracks) {
+        for (let root=track.parentElement; root && root!==reply && !seen.has(root); root=root.parentElement) {
+          seen.add(root);
+          if (root.matches('main,body,html') || !reply.contains(root)) break;
+          const parts=capture.parts.filter(p=>root.contains(p.node));
+          if (parts.length<2) continue;
+          const count=capture.tracks.filter(el=>root.contains(el)).length;
+          if (count>=2) groupCandidate(root,parts[0].start,parts.at(-1).end,count);
+        }
+      }
+    }
+    capture.groups.sort((a,b)=>b.end-b.start-(a.end-a.start));
+    for (const group of capture.groups) {
+      if (capture.targets.some(t=>t.start<group.end && t.end>group.start)) continue;
+      if (layout.length>=512) break;
+      capture.targets.push(group);
+      layout.push(['card',group.start,group.end]);
+    }
+    capture.targets.sort((a,b)=>a.start-b.start || b.end-a.end);
+    capture.targets=capture.targets.filter((target,i,all)=>
+      !all.slice(0,i).some(other=>other.end>target.start)).slice(0,6);
+    return text ? {status:'answer',text,...(layout.length && {layout})} : {status:'noAnswer'};
+  }
+
+  // A track label and its value may be separate paragraphs. Count actual
+  // tracks, not paragraphs, and avoid absorbing surrounding answer sections.
+  function groupCandidate(root,start,end,count) {
+    if (end<=start || end-start>160*(count+2) ||
+        root.querySelector('table,pre,blockquote,form,textarea,[contenteditable=true]')) return;
+    capture.groups.push({root,start,end});
+  }
+
+  function rendered() {
+    const renderer=globalThis.__bffdRenderer;
+    if (!renderer || !capture || guard() || !capture.reply.isConnected ||
+        capture.text!==answerText(bodyNodes(capture.reply),undefined,capture.legacy)) return {status:'changed'};
+    const {reply,targets,text}=capture;
+    if (pending && (!pending.sent || !accepted || messages().at(-1)!==reply)) return {status:'changed'};
+    const frames=[];
+    let budget=400000;
+    for (const {root,start,end} of targets) {
+      if (!reply.contains(root)) continue;
+      try {
+        const item=renderer.frame(root,text,start,end,capture.inlines);
+        if (!item || (budget-=JSON.stringify(item).length)<0) continue;
+        frames.push(item);
+      } catch { /* Unavailable decoration must not cost the text. */ }
+    }
+    return {status:'snapshot',text,frames,hidden:document.hidden};
+  }
+
+  // A separate, read-only invocation on a known conversation. Never inspect
+  // the questions, touch the composer or disturb a live send/read binding.
+  async function readArchive({texts,move,top,reveal}) {
+    const status=guard();
+    if (status || path==='/') return {status:status || 'changed'};
+    const all=messages();
+    if (!all.length) return {status:'loading'};
+    let area=all[0].parentElement;
+    for (;area;area=area.parentElement) {
+      if (!area.contains(all.at(-1)) || area.closest(rows+',nav,aside,form,dialog,pre,code')) continue;
+      if (area===document.scrollingElement ? !all[0].closest('main,[role="main"]') :
+          !/^(auto|scroll|overlay)$/.test(getComputedStyle(area).overflowY)) continue;
+      if (area.clientHeight && area.scrollHeight>area.clientHeight+2) break;
+    }
+    const before=area?.scrollTop ?? 0;
+    if (move) {
+      if (area) {
+        const reverse=getComputedStyle(area).flexDirection==='column-reverse';
+        const dest=move==='bottom' ? (reverse ? 0 : area.scrollHeight) :
+          move==='up' ? before-area.clientHeight*.82 : top;
+        if (Number.isFinite(dest)) area.scrollTo({top:dest,behavior:'instant'});
+        if (document.hidden && area.scrollTop!==before)
+          (area===document.scrollingElement ? document : area).dispatchEvent(new Event('scroll'));
+      }
+      return {status:'moved',before,changed:!!area && area.scrollTop!==before};
+    }
+    const items=[];
+    const compact=s=>s.replace(/[\s\u200b\ufeff]+/gu,'');
+    const targets=texts.map(compact);
+    let budget=2000000;
+    for (const reply of all) {
+      if (byUser(reply) || reply.querySelector('[role="alert"],[data-testid="error-message"]')) continue;
+      const nodes=bodyNodes(reply);
+      const publicText=legacy=>answerText(nodes,undefined,legacy)
+        .replace(/\n〔(?:建议结束|轮末记忆)-[A-Za-z0-9]+〕[\s\S]*$/u,'').trimEnd();
+      let body=publicText(false), legacy=false;
+      if (!targets.includes(compact(body)) && reply.querySelector('math annotation')) {
+        legacy=true;
+        body=publicText(true);
+      }
+      const key=compact(body), index=targets.indexOf(key);
+      if (!key || index<0 || targets.lastIndexOf(key)!==index) continue;
+      if (reveal!==undefined && index!==reveal) continue;
+      const {layout=[]}=remember(reply,nodes,legacy);
+      if (reveal===index) {
+        const track=capture.tracks[0];
+        if (area && track) {
+          const y=track.getBoundingClientRect().top-(area===document.scrollingElement ? 0 : area.getBoundingClientRect().top);
+          area.scrollTo({top:before+y-area.clientHeight*.4,behavior:'instant'});
+        }
+        return {status:'moved',before};
+      }
+      if (capture.cites.length) await resolveCites(body.length);
+      const valid=layout.filter(h=>h[2]<=body.length);
+      const frames=capture.targets.length ? (rendered().frames || []).filter(f=>f.end<=body.length) : [];
+      if ((budget-=JSON.stringify(frames).length)<0) break;
+      items.push({index,layout:valid,frames,...(body!==texts[index] && {body})});
+    }
+    return {status:'archive',items};
+  }
+
+  // Only source markers in this answer are eligible. Numbers in prose,
+  // code, and unrelated links never acquire a destination.
+  function source(el) {
+    const link=el.closest('a[href]') || el.querySelector('a[href]') || el;
+    const href=link.getAttribute('href') || el.dataset.url || el.dataset.href;
+    if (!/^https?:\/\/[^\s\\]+$/i.test(href) || href.length>2048) return;
+    let url;
+    try { url=new URL(href); } catch { return; }
+    if (url.username || url.password || url.origin===home || url.href.length>2048) return;
+    const title=comparable(link.title || el.dataset.title || link.getAttribute('aria-label') || link.innerText);
+    return [url.href,/^[-\[\]0-9\s]+$/.test(title) ? '' : Array.from(title).slice(0,160).join('')];
+  }
+
+  async function resolveCites(limit) {
+    const {reply,cites,legacy,text}=capture;
+    const until=Date.now()+2600;
+    for (const {live,hint} of cites) {
+      if (hint[3] || hint[2]>limit) continue;
+      if (!reply.contains(live) || !live.isConnected || Date.now()>=until || guard()) break;
+      // Some DeepSeek versions put the link only in the marker's hover
+      // preview. Never click an outbound link or expand reasoning.
+      const preview='[role="tooltip"],.ds-tooltip,.ds-popover,.ds-floating-position-wrapper';
+      const before=new Set(find(preview));
+      const hover=type=>live.dispatchEvent(new MouseEvent(type,{bubbles:true,view:window}));
+      try {
+        hover('mouseover');
+        const end=Math.min(until,Date.now()+440);
+        while (Date.now()<end && reply.contains(live)) {
+          await new Promise(resolve=>setTimeout(resolve,70));
+          const id=live.getAttribute('aria-describedby') || live.getAttribute('aria-controls');
+          const tip=id && document.getElementById(id);
+          const roots=tip && visible(tip) ? [tip] : find(preview).filter(el=>!before.has(el));
+          const links=new Set(roots.flatMap(el=>find('a[href]',el)));
+          const src=source(live) || (links.size===1 && source([...links][0]));
+          if (src) {
+            if (reply.contains(live) && !guard() && text===answerText(bodyNodes(reply),undefined,legacy))
+              hint.splice(3,2,...src);
+            break;
+          }
+        }
+      } catch { /* Leave the marker unlinked. */ }
+      finally { hover('mouseout'); }
+    }
+    return cites.map(c=>c.hint);
+  }
+
+  // Positions refer to the filtered answer. Never export page markup.
+  function collectLayout(copy, originals, raw, base, layout, formulas) {
+    const offset = base - (raw.length - raw.trimStart().length);
+    const end = base + raw.trim().length;
+    let pos = offset;
+    function walk(el, depth) {
+      if (el.nodeType === Node.TEXT_NODE) { pos += clean(el.data).length; return; }
+      if (el.nodeType !== Node.ELEMENT_NODE) return;
+      if (layout.length >= 512 || depth > 32) { pos += clean(el.textContent).length; return; }
+      const start = Math.max(base,pos);
+      const live = originals.get(el);
+      const formula=formulas?.get(el);
+      if (formula) {
+        const a=pos+formula.offset, b=a+formula.length;
+        pos+=clean(el.textContent).length;
+        if (live && start<=a && b<=pos && pos<=end) {
+          layout.push([formula.kind,start,pos,a,b]);
+          capture.inlines.set(live,[start,pos]);
+        }
+        return;
+      }
+      if (!gpt && live && live.matches('.ds-markdown-cite,[data-citation-index],sup:has(a[href]),a[href]') &&
+          !live.closest('pre,code') && visible(live) && /^(?:-?[1-9]\d{0,3}|\[[1-9]\d{0,3}\])$/.test(el.textContent) &&
+          (!live.matches('a') || live.matches('.ds-markdown-cite,[data-citation-index]') || source(live))) {
+        pos+=el.textContent.length;
+        if (pos<=end && capture.cites.length<64) {
+          const hint=['cite',start,pos,...(source(live) || ['',''])];
+          layout.push(hint);
+          capture.cites.push({live,hint});
+          capture.inlines.set(live,[start,pos]);
+        }
+        return;
+      }
+      const slot = layout.length;
+      for (const child of el.childNodes) walk(child,depth+1);
+      if (!live || live.closest('pre,code') && !live.matches('pre')) return;
+      const stop = Math.min(end,pos);
+      if (layout.length>=slot+2 && !live.matches('table,thead,tbody,tfoot,tr,th,td')) {
+        const nested=layout.slice(slot);
+        const bars=nested.filter(h=>h[0]==='bar').length;
+        if (bars>=2 && !nested.some(h=>h[0]==='card' || h[0]==='table'))
+          groupCandidate(live,start,stop,bars);
+      }
+      if (el===copy || !visible(live)) return;
+      let kind = el.localName;
+      if (kind==='b') kind = 'strong';
+      if (kind==='i') kind = 'em';
+      if (kind==='del') kind = 's';
+      if (/^(?:h[1-6]|em|strong|s|pre|code|blockquote|ul|ol|li|table|tr|th|td)$/.test(kind)) {
+        if (stop>start) {
+          layout.splice(slot,0,[kind,start,stop]);
+          if (kind==='table') capture?.targets.push({root:live,start,end:stop});
+        }
+        return;
+      }
+      if (!live.matches('div,span,section,figure,article,meter,progress,[role="progressbar"],[role="meter"]')) return;
+      const rect = live.getBoundingClientRect();
+      if (rect.width < 24) return;
+      const style = getComputedStyle(live);
+      const bar = live.matches('meter,progress,[role="progressbar"],[role="meter"]');
+      const fill = live.firstElementChild;
+      if (bar || (fill && live.childElementCount===1 && !el.textContent.trim() &&
+          rect.width>60 && rect.height>=3 && rect.height<=22 && rect.width>rect.height*4)) {
+        const min = Number(live.getAttribute('aria-valuemin') ?? live.min ?? 0);
+        const max = Number(live.getAttribute('aria-valuemax') ?? live.max ?? 100);
+        const val = live.getAttribute('aria-valuenow') ?? live.value;
+        const width = fill?.getBoundingClientRect().width;
+        const percent = val!=null && max>min ? (Number(val)-min)*100/(max-min) : width*100/rect.width;
+        const rgb = fill && /^rgb\((\d+), (\d+), (\d+)\)$/.exec(getComputedStyle(fill).backgroundColor);
+        if ((bar || rgb) && percent>=0 && percent<=100.01 && stop>=base) {
+          const color = rgb ? (+rgb[1]<<16) + (+rgb[2]<<8) + +rgb[3] : null;
+          capture.tracks.push(live);
+          layout.push(['bar',stop,stop,Math.min(100,Math.round(percent*100)/100),color]);
+        }
+        return;
+      }
+      if (stop<=start || !el.textContent.trim()) return;
+      if (rect.width>=120 && parseFloat(style.borderTopLeftRadius)>=6 &&
+          (parseFloat(style.borderTopWidth)>0 || style.backgroundColor!=='rgba(0, 0, 0, 0)')) kind = 'card';
+      else if (style.display==='flex' && style.flexDirection==='row' && style.justifyContent==='space-between' &&
+               el.children.length===2) kind = 'row';
+      else if (parseFloat(style.fontSize)>=22 && !el.childElementCount) kind = 'large';
+      else return;
+      layout.splice(slot,0,[kind,start,stop]);
+      if (kind==='card') capture?.targets.push({root:live,start,end:stop});
+    }
+    walk(copy,0);
+  }
+
+  function plain(node, reply, layout, base=0, legacy=false) {
     // Preserve soft line breaks, code indentation and the context of quoted
     // markers. A quoted example must never count as this site's closing vote.
     const copy = node.cloneNode(true);
+    let originals;
+    if (layout && layout.length<512) {
+      const live = query('*',node);
+      if (live.length<=8000) originals = new Map(query('*',copy).map((el,i)=>[el,live[i]])).set(copy,node);
+    }
     if (!reply && uploads) query(uploads.cards,copy).forEach(n=>n.remove());
     query([controls, thought, hidden, 'script,style,svg,noscript,.sr-only'].join(','), copy)
       .forEach(n => n.remove());
+    const formulas=(!legacy || layout) && globalThis.__bffdRenderer?.math(copy,legacy);
     query('br', copy).forEach(n => n.replaceWith('\n'));
     query('pre', copy).forEach(n => { n.textContent = (n.querySelector('code') || n).textContent; });
     query('p,div,h1,h2,h3,h4,h5,h6,li,pre,blockquote,tr', copy).forEach(el => {
@@ -151,7 +417,13 @@ export function bindComposer({ site, home, path, prefix, binding }) {
         }
       }
     }
-    return clean(copy.textContent).trim();
+    const raw = clean(copy.textContent);
+    if (originals) {
+      const prev = layout.length;
+      try { collectLayout(copy,originals,raw,base,layout,formulas); }
+      catch { layout.length = prev; } // Layout must never block the relay.
+    }
+    return raw.trim();
   }
 
   function hasActions(row, nodes) {
@@ -171,10 +443,10 @@ export function bindComposer({ site, home, path, prefix, binding }) {
       }
     }
     const primary = !gpt && nodes.at(-1)?.closest(finalBody);
-    const body = !gpt && (primary || nodes.at(-1));
+    const body = primary || nodes.at(-1);
     const actions = query(controls + ',.ds-icon-button,.ds-button', area).filter(el =>
-      outside(el) && (gpt || (body && visible(el) && !el.closest('nav,aside,form,dialog,[role="dialog"]') &&
-        !body.contains(el) && (body.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))));
+      outside(el) && body && visible(el) && !disabled(el) && !el.closest('nav,aside,form,dialog,[role="dialog"]') &&
+      !body.contains(el) && (body.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
     if (actions.some(el => el.dataset.testid === 'copy-turn-action-button' ||
       (!gpt && /^(复制答案|复制内容|复制到剪贴板|copy answer|copy to clipboard)$/i.test(label(el))) ||
       /^(复制|复制回答|复制文本|复制回复|copy|copy (message|text|response))$/i.test(label(el)))) return true;
@@ -227,54 +499,284 @@ export function bindComposer({ site, home, path, prefix, binding }) {
     return plain(row.querySelector('.whitespace-pre-wrap,.ds-user-message,.ds-message-content') || row, false);
   }
 
-  // Read only completed question/answer pairs. Never include thought panels,
-  // suggested prompts, toolbars or content from another conversation.
-  function history() {
+  function answerText(nodes, layout, legacy=false) {
+    let text = '';
+    for (const node of nodes) {
+      const sep = text ? '\n\n' : '';
+      const part = plain(node,true,layout,text.length+sep.length,legacy);
+      if (part && layout) capture.parts.push({node,start:text.length+sep.length,end:text.length+sep.length+part.length});
+      if (part) text += sep + part;
+    }
+    return text;
+  }
+
+  // Only the last pair belongs to the live cursor. Older rows may mount or
+  // disappear at any time. The caller advances its own counter on success.
+  let accepted, anchor, latestOnly = false;
+  const rowKey = row => byUser(row) ? 'Q' + comparable(userText(row)) : 'A' + answerText(bodyNodes(row));
+  function sameReply(all) {
+    if (!anchor || all.at(-1) !== anchor.reply) return false;
+    const {user,reply,id,prompt} = anchor;
+    return ((all.length === 1 && !user.isConnected) || (all.length === 2 && all[0] === user)) &&
+      reply.dataset.messageId === id && !byUser(reply) && rowKey(user) === prompt;
+  }
+  function uniqueTail(rows, expected) {
+    const offset = expected.length - rows.length;
+    if (offset < 0 || !rows.length) return false;
+    const keys = rows.map(rowKey);
+    const matches = start => keys.every((key,i) => key.length > 1 && key === expected[start+i]);
+    if (!matches(offset)) return false;
+    // A repeated question alone cannot distinguish a new reply from an old one.
+    for (let i=0; i<offset; i++) if (expected[i] === keys[0] && matches(i)) return false;
+    return true;
+  }
+  function messageCount(all = messages()) {
+    if (!accepted) return latestOnly ? Math.min(all.length,2) : all.length;
+    if (sameReply(all)) return rowKey(all.at(-1)) === accepted.keys[1] ? accepted.count : -1;
+    return all.length >= 2 && uniqueTail(all.slice(-2),accepted.keys) ? accepted.count : -1;
+  }
+
+  // Follow only the conversation's own scroll container. Never click a
+  // "down" icon, focus the editor, or scroll a code block / sidebar.
+  function followEnd(all, state) {
+    const last = all.at(-1);
+    if (!last || state.moves >= 5 || Date.now() < state.nextMove) return false;
+    const root = document.scrollingElement;
+    for (let area=last.parentElement; area; area=area.parentElement) {
+      if (!area.contains(all[0]) || area.closest(rows+',nav,aside,form,dialog,pre,code')) continue;
+      if (area === root ? !last.closest('main,[role="main"]') :
+          !/^(auto|scroll|overlay)$/.test(getComputedStyle(area).overflowY)) continue;
+      const extent=area.scrollHeight-area.clientHeight;
+      if (!area.clientHeight || extent<=2) continue;
+      const end=getComputedStyle(area).flexDirection==='column-reverse' ? 0 : extent;
+      if (Math.abs(end-area.scrollTop)<=2) return false;
+      const before=area.scrollTop;
+      area.scrollTo({top:end,behavior:'instant'});
+      if (area.scrollTop===before) return false;
+      state.moves=(state.moves || 0)+1;
+      state.nextMove=Date.now()+500;
+      // Hidden documents may defer native scroll event delivery until a
+      // paint. Notify the virtual list of the new position without a frame.
+      if (document.hidden) (area===root ? document : area).dispatchEvent(new Event('scroll'));
+      return true;
+    }
+    return false;
+  }
+
+  // On a fresh binding never reconstruct missing history from the local run.
+  // A pinned, draft-free history check may reveal one screen of older rows.
+  let beforeReveal;
+  function revealHistory(all, minRows, box) {
+    if (beforeReveal && !uniqueTail(all.slice(-beforeReveal.length),beforeReveal)) return 'changed';
+    if (!all.length || byUser(all.at(-1)) || (all.length >= minRows && byUser(all[0]))) return '';
+    if (beforeReveal) return 'loadingHistory';
+    for (let area=all[0].parentElement; area && area!==document.body; area=area.parentElement) {
+      if (area.contains(box)) break;
+      if (!area.contains(all.at(-1)) || !area.scrollTop || !area.clientHeight ||
+          !/^(auto|scroll|overlay)$/.test(getComputedStyle(area).overflowY)) continue;
+      beforeReveal = all.map(rowKey);
+      area.scrollBy({top:-area.clientHeight,behavior:'instant'});
+      return 'loadingHistory';
+    }
+    return 'historyWindow';
+  }
+
+  // Copy the final body directly into the local channel. The native copy
+  // action is a completion signal only. Leave the system clipboard alone.
+  function copyLatest(reply, capture=false) {
+    if (reply.querySelector('[role="alert"],[data-testid="error-message"]')) return {status:'error'};
+    const nodes=bodyNodes(reply);
+    if (!nodes.length) return {status:'noAnswer'};
+    if (!hasActions(reply,nodes)) return {status:'noActions'};
+    if (capture) return remember(reply,nodes);
+    const text=answerText(nodes);
+    return text ? {status:'answer',text} : {status:'noAnswer'};
+  }
+
+  // Re-read just one known answer on a pinned thread. A virtual list can
+  // discard either end, so don't assume an absolute index in the DOM.
+  function captureHistory(prompt, earlier) {
     const all = messages();
+    const key = comparable(prompt);
+    const matches = all.filter(row => byUser(row) && comparable(userText(row)) === key);
+    if (matches.length > 1 || !key) return {status:'changed'};
+    if (!matches.length) {
+      if (earlier && all.length) {
+        for (let area=all[0].parentElement; area; area=area.parentElement) {
+          if (!area.contains(all.at(-1)) || area.closest(rows+',nav,aside,form,dialog,pre,code')) continue;
+          const root = area===document.scrollingElement;
+          if (root ? !all[0].closest('main,[role="main"]') :
+              !/^(auto|scroll|overlay)$/.test(getComputedStyle(area).overflowY)) continue;
+          if (area.scrollHeight<=area.clientHeight+2) continue;
+          const top = getComputedStyle(area).flexDirection==='column-reverse' ? -area.scrollHeight : 0;
+          area.scrollTo({top,behavior:'instant'});
+          if (document.hidden) (root ? document : area).dispatchEvent(new Event('scroll'));
+          return {status:'loadingHistory'};
+        }
+      }
+      return {status:'historyWindow'};
+    }
+    const reply = all[all.indexOf(matches[0])+1];
+    if (!reply || byUser(reply)) return {status:'unpaired'};
+    if (earlier) reply.scrollIntoView({block:'center',behavior:'instant'});
+    if (reply === all.at(-1)) return copyLatest(reply,true);
+    if (reply.querySelector('[role="alert"],[data-testid="error-message"]')) return {status:'error'};
+    return remember(reply,bodyNodes(reply));
+  }
+
+  // Legacy lookup may need earlier pairs. New pinned lookups only inspect
+  // the latest question and its completed answer on each original tab.
+  function history() {
+    const all = latestOnly ? messages().slice(-2) : messages();
     if (!all.length || all.length % 2) return {status:'unpaired'};
     const turns = [];
     for (let i=0; i<all.length; i+=2) {
       const user = all[i], reply = all[i+1];
-      if (reply.querySelector('[role="alert"],[data-testid="error-message"]')) return {status:'error'};
       if (!byUser(user) || byUser(reply)) return {status:'roleMismatch'};
       const prompt = userText(user);
-      const nodes = bodyNodes(reply);
-      const answer = nodes.map(el => plain(el, true)).filter(Boolean).join('\n\n');
       if (!prompt) return {status:'noPrompt'};
+      let answer;
+      if (i+2===all.length) {
+        const latest=copyLatest(reply);
+        if (latest.status!=='answer') return latest;
+        answer=latest.text;
+      } else {
+        if (reply.querySelector('[role="alert"],[data-testid="error-message"]')) return {status:'error'};
+        answer=answerText(bodyNodes(reply));
+      }
       if (!answer) return {status:'noAnswer'};
-      if (i+2 === all.length && !hasActions(reply,nodes)) return {status:'noActions'};
-      turns.push({prompt,answer});
+      const pair={prompt,answer};
+      // Only for comparing a pre-1.1.16 saved turn, never for forwarding.
+      if (reply.querySelector('math annotation')) {
+        const legacy=answerText(bodyNodes(reply),undefined,true);
+        if (legacy!==answer) pair.legacyAnswer=legacy;
+      }
+      turns.push(pair);
     }
     return {status:'history', turns};
   }
 
   const waiting = reason => ({status:'waiting', reason});
-  function read() {
-    if (!pending?.sent) return {status: 'changed'};
-    const all = messages();
-    const added = all.slice(lastCount);
-    if (!added.length) return waiting('prompt');
-    const [user, reply] = added;
-    if (added.length > 2 || !byUser(user)) return {status: 'changed'};
-    const echo = comparable(userText(user));
-    if (!echo) return waiting('prompt');
-    if (echo !== comparable(pending.text)) return {status: 'changed'};
+  function locateTurn(all) {
+    // A long response can push even its own question out of the virtual list.
+    // In that case only the exact assistant element verified earlier may stay.
+    if (sameReply(all)) return {reply:anchor.reply};
+    anchor = undefined;
+    if (!all.length) return waiting('prompt');
+    const {prior,previousRow,promptKey} = pending;
+    const previousIndex = previousRow ? all.lastIndexOf(previousRow) : -1;
+    if ((!prior.length && all.length>2) || (previousIndex>=0 && all.length-previousIndex>3))
+      return {status:'extraMessages'};
+    const last = all.at(-1), penultimate = all.at(-2);
+    if (prior.length && (previousIndex<0 || last===previousRow) &&
+        !byUser(last) && rowKey(last)===prior.at(-1) && (!penultimate || rowKey(penultimate)===prior.at(-2)))
+      return waiting('previous');
+    // The submitted question must be last, or immediately followed by
+    // the latest answer. Never search back to an older matching reply.
+    const matches = row => row && byUser(row) && rowKey(row)===promptKey;
+    const index = matches(penultimate) ? all.length-2 : matches(last) ? all.length-1 : -1;
+    if (index<0) return prior.length && previousIndex<0 ? waiting('window') : {status:'changed'};
+    if (previousIndex>=0 && index!==previousIndex+1) return {status:'extraMessages'};
+    if (index && (!prior.length || rowKey(all[index-1])!==prior.at(-1))) return {status:'changed'};
+    if (!index && prior.at(-2)===promptKey) return waiting('window');
+    const user=all[index], reply=all[index+1];
     if (!reply) return waiting('response');
-    if (reply.querySelector('[role="alert"],[data-testid="error-message"]')) return {status: 'error'};
-    // DeepSeek may create the row before it mounts the assistant's Markdown node.
-    if (!gpt && !reply.textContent.trim() && !reply.querySelector(markdown)) return waiting('body');
-    if (byUser(reply)) return {status: 'changed'};
-    const nodes = bodyNodes(reply);
-    if (!nodes.length) return waiting('body');
-    if (!hasActions(reply,nodes)) return waiting('actions');
-    const text = nodes.map(el => plain(el, true)).filter(Boolean).join('\n\n');
-    return text ? {status: 'answer', text, count: all.length} : waiting('body');
+    if (byUser(reply)) {
+      if (gpt || explicitUser(reply)) return {status:'changed'};
+      // An untyped DeepSeek row may contain a temporary image-analysis label.
+      // It cannot establish the identity of an answer, even if it has text.
+      return reply.querySelector('[role="alert"],[data-testid="error-message"]') ? {status:'error'} : waiting('body');
+    }
+    anchor = {user,reply,id:reply.dataset.messageId,prompt:promptKey};
+    return {reply};
   }
 
+  function read() {
+    if (!pending?.sent) return {status: 'changed'};
+    accepted = undefined;
+    const status = guard(true);
+    if (status && status !== 'busy') return {status};
+    // Pin the echoed question and adjacent reply while they are still mounted.
+    // During generation we never return a partial answer.
+    const all = messages();
+    const turn = locateTurn(all);
+    const follow = reason => {
+      const box=textBox();
+      if (box && !draft(box).trim() && !attachments(composer(box)) && followEnd(all,pending))
+        pending.followed=true;
+      return pending.followed ? {...waiting(reason),followed:true} : waiting(reason);
+    };
+    if (turn.status==='waiting' && ['previous','response','window'].includes(turn.reason)) {
+      const progress=follow(turn.reason);
+      if (!status || turn.reason==='previous') return progress;
+    }
+    if (status && turn.status !== 'extraMessages') return {status};
+    if (turn.status) return turn;
+    const latest=copyLatest(turn.reply,true);
+    if (latest.status==='noActions') return follow('actions');
+    if (latest.status==='noAnswer') return follow('body');
+    if (latest.status!=='answer') return latest;
+    const {text}=latest;
+    accepted = {keys:[pending.promptKey,'A'+text],count:lastCount+2};
+    return {...latest, count: lastCount + 2};
+  }
+
+  // One bounded, read-only observation per driver request. Changes can wake
+  // the driver between periodic samples, including a return to streaming.
+  function watchRead(ms) {
+    const first = read();
+    // Hidden documents can suspend animation frames and throttle JS timers.
+    // Return a snapshot immediately so the local driver owns the next tick.
+    if (document.hidden) return {...first,hidden:true};
+    if (!Number.isFinite(ms) || ms <= 0 || !['busy','waiting','answer'].includes(first.status)) return first;
+    const same = other => other && first.status === other.status && first.reason === other.reason &&
+      first.text === other.text && first.count === other.count;
+    const report = sample => {
+      pending.previous = sample;
+      return {...sample,observed:true};
+    };
+    if (!same(pending.previous)) return report(first);
+    return new Promise(resolve => {
+      let frame, done = false;
+      const visibility = () => check(true);
+      const changes = new MutationObserver(records => {
+        if (frame || (first.status === 'busy' && records.every(r => r.type === 'characterData' ||
+            (r.type === 'childList' && r.target.closest?.(markdown))))) return;
+        frame = requestAnimationFrame(() => check(false));
+      });
+      function check(expired) {
+        if (done) return;
+        let sample;
+        try { sample = read(); } catch { sample = {status:'closed'}; }
+        if (!expired && !document.hidden && same(sample)) {
+          frame = undefined;
+          return;
+        }
+        done = true;
+        document.removeEventListener('visibilitychange',visibility);
+        changes.disconnect();
+        if (frame) cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        resolve(document.hidden ? {...sample,hidden:true} : report(sample));
+      }
+      const timer = setTimeout(() => check(true),Math.min(ms,280));
+      document.addEventListener('visibilitychange',visibility);
+      changes.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,
+        attributeFilter:['class','style','hidden','disabled','aria-disabled','aria-hidden','aria-label',
+          'data-testid','data-is-streaming','data-message-id']});
+    });
+  }
+
+  const lookup = {};
   const perform = request => {
-    const status = guard(request.op === 'read' && pending?.sent);
+    if (request.op === 'read') return watchRead(request.watchMs);
+    if (request.op === 'layout') {
+      const snapshot=rendered();
+      if (snapshot.status!=='snapshot' || !capture.cites.some(c=>!c.hint[3])) return snapshot;
+      return resolveCites(snapshot.text.length).then(cites=>({...snapshot,cites}));
+    }
+    const status = guard();
     if (status) return {status};
-    if (request.op === 'read') return read();
     if (request.op === 'matchOpening') {
       // When the second provider failed before its ID was saved, compare
       // locally. Never return text from other open chats to the worker.
@@ -293,7 +795,8 @@ export function bindComposer({ site, home, path, prefix, binding }) {
     if (locked && !(request.op==='canSend' && pending?.upload && box===pending.box))
       return {status:'missing'};
     const area = composer(box);
-    const count = messages().length;
+    const count = messageCount();
+    if (count < 0) return {status:'changed'};
     if (request.op === 'probe' && path === '/' && count && !(request.forUpload && pending?.sent))
       return {status:'occupied'};
     const initial = draft(box);
@@ -365,6 +868,8 @@ export function bindComposer({ site, home, path, prefix, binding }) {
       return {status:'draft', kind};
     }
     if (request.op === 'history') {
+      if (gpt && path!=='/' && !pending && !checkedHistory && typeof request.capturePrompt==='string')
+        return captureHistory(request.capturePrompt,request.earlier===true);
       if (path === '/' || count !== lastCount) return {status:'changed'};
       const snapshot = history();
       if (snapshot.status === 'history') checkedHistory ??= JSON.stringify(snapshot.turns);
@@ -387,10 +892,23 @@ export function bindComposer({ site, home, path, prefix, binding }) {
     if (request.op === 'probe') {
       // A subsequent file can be sent in the conversation just established on this document.
       // Never reset its read cursor while checking an extension capability.
-      if (request.forUpload) return {status:'ready',count,uploads:!!uploads,
+      if (request.forUpload) return {status:'ready',count,uploads:!!uploads,layout:true,
         ...(uploads && request.checkPng===true && {png:uploads.pngProbe(area)})};
+      if (path!=='/' && request.history && request.latest===true && !pending && !checkedHistory) {
+        const all=messages();
+        if (followEnd(all,lookup)) return {status:'loadingHistory'};
+        latestOnly=true;
+        if (all.length<2 || byUser(all.at(-1))) return {status:'unpaired'};
+        lastCount=2;
+        return {status:'ready',count:lastCount,latest:true};
+      }
       if (path !== '/' && !messages().some(r => !byUser(r) && bodyNodes(r).length))
         return {status: request.history && count ? 'noAnswer' : 'missing'};
+      if (!gpt && path!=='/' && request.history && !pending && !checkedHistory &&
+          Number.isInteger(request.minRows) && request.minRows>0) {
+        const status = revealHistory(messages(),request.minRows,box);
+        if (status) return {status};
+      }
       lastCount = count;
       return {status: 'ready', count};
     }
@@ -407,7 +925,7 @@ export function bindComposer({ site, home, path, prefix, binding }) {
         arrows: find(controls, area).filter(el => arrow(el) && disabled(el)),
       };
       setDraft(box, text);
-      if (upload && (guard() || box !== textBox() || messages().length !== count ||
+      if (upload && (guard() || box !== textBox() || messageCount() !== count ||
           draft(box) !== text || !upload.start())) return {status:'uploadStart'};
       return {status: draft(box) === text ? 'filled' : 'changed'};
     }
@@ -427,12 +945,20 @@ export function bindComposer({ site, home, path, prefix, binding }) {
     }
     if (request.op !== 'submit' || pending.button !== send || !Number.isFinite(request.until) ||
         Date.now() > request.until) return {status: 'changed'};
+    const previous = messages().slice(-2);
+    pending.previousRow=previous.at(-1);
+    pending.prior=accepted?.keys || previous.map(rowKey);
+    pending.promptKey='Q'+comparable(pending.text);
+    accepted = undefined;
+    latestOnly = false;
+    anchor = undefined;
     pending.sent = true;
     pending.upload = null;
     checkedHistory = undefined;
     send.click();
     return {status: guard(true) === 'changed' ? 'changed' : 'sent'};
   };
+  if (archive) return readArchive(archive);
   if (!binding) return perform;
   if (location.origin !== home) return false;
   globalThis.__bffd = {binding, perform};

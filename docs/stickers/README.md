@@ -74,7 +74,7 @@ Content-Type: application/json
 
 ### 对 BFFD 现有模式的影响
 
-- **PC 普通 Chrome。** [收发驱动](../../pc_browser.py)通过扩展 1.1.6 的固定操作传送文件字节。[双站编辑器](../../browser/extension/composer.mjs)和 [Gemini 编辑器](../../browser/extension/gemini.mjs)将已有附件识别为草稿。ChatGPT 同时有多个文件入口时，纯图片可选唯一的图片入口。DeepSeek 和 ChatGPT 仅有无标签缩略图时在本页核对表情像素，参见[投递与恢复检查](../IMPLEMENTATION.md#附件投递)。
+- **PC 普通 Chrome。** [收发驱动](../../pc_browser.py)通过[本地扩展](../../browser/extension/manifest.json)的固定操作传送文件字节。[双站编辑器](../../browser/extension/composer.mjs)和 [Gemini 编辑器](../../browser/extension/gemini.mjs)将已有附件识别为草稿。ChatGPT 同时有多个文件入口时，纯图片可选唯一的图片入口。DeepSeek 和 ChatGPT 仅有无标签缩略图时在本页核对表情像素，参见[投递与恢复检查](../IMPLEMENTATION.md#附件投递)。
 - **轮次、恢复和点评。** [轮次控制](../../duel.py)和[历史记录](../../runs.py)要求非空正文。表情跟随原发言，不额外计轮。[恢复逻辑](../../browser/resume.mjs)核对公开正文后，从台词重新生成下一条所需的配图，不重取用户文件。[Gemini 点评](../../gemini.py)读公开文字节选，配图只在控制台展示。
 - **手机。** 当前 ADB 模式发送文字。系统[分享面板](https://developer.android.com/training/sharing/send)可把图片交给兼容应用，仍需用户核对接收会话。PC 扩展的测试结果不覆盖手机端。
 
@@ -104,7 +104,7 @@ Windows x64，Node.js 24.11.1，已安装 Noto Sans SC。npm 主包和 Windows �
 在项目根目录用 PowerShell 运行。需要 Node.js 20+ 和中文字体，首次安装要联网。脚本只在本机随机端口短暂自测，结束即关闭，输出目录会打印在终端。复用项目的正式渲染代码，不启动控制台。
 
 ```powershell
-npm.cmd ci --prefix browser
+npm.cmd ci --prefix browser --omit=dev
 node docs/stickers/probe.mjs
 ```
 

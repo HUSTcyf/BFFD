@@ -66,7 +66,7 @@ async function panel(t, {runs=[], job={running:false}, config={}, sites={}, conn
     }
     if (/^\/api\/runs\/[\d-]+\/stickers\/(?:1|review)\.png$/.test(pathname))
       return route.fulfill({path:fileURLToPath(new URL('../../web/assets/logo.png',import.meta.url))});
-    if (!/^\/(?:app\.js|style\.css|assets\/[a-z_]+\.png)?$/.test(pathname)) return route.abort();
+    if (!/^\/(?:app\.js|reply\.js|vendor\/(?:markdown-(?:it(?:-cjk-friendly)?|math)\.min\.js|katex\.min\.css|fonts\/KaTeX_[\w-]+\.woff2)|style\.css|assets\/[a-z_]+\.png)?$/.test(pathname)) return route.abort();
     const file = pathname.slice(1) || 'index.html';
     return route.fulfill({path:fileURLToPath(new URL('../../web/' + file, import.meta.url))});
   });
@@ -179,6 +179,202 @@ test('本地表情可下载，点评与玩家显示图片，文字兜底保留�
   assert.equal(await el('.msg--deepseek .sticker img').getAttribute('src'),'/api/runs/'+run.id+'/stickers/1.png');
   assert.match(await el('.cat-review .sticker img').getAttribute('alt'),/赞/);
   assert.deepEqual(posts,[]);
+});
+
+function answerRun(text,layout) {
+  return {id:'20261214-123456',topic:'阶段报告',mode:'browser',starter:'chatgpt',status:'done',
+    end_reason:'max_rounds',max_rounds:1,messages:[{speaker:'chatgpt',round:1,text,layout}]};
+}
+
+test('回答按安全 Markdown 显示，原始 HTML、外部图片和代码中的评分示例不执行',async t=>{
+  const text = ['## 结论','**粗体**、_斜体_、`示例`','', '- 一','- 二','','> 摘录','',
+    '| 等级 | 值 |','|---|---|','|甲|1|','', '```txt','测试成绩50%','10/20 分','甲','2/10','乙','8/10','```',
+    '<img src=x onerror=alert(1)> ![外部图](https://example.org/tracker.png) [坏链接](javascript:alert(1))'].join('\n');
+  const {el,posts} = await panel(t,{runs:[answerRun(text)]});
+  for(const selector of ['h2','strong','em','code','blockquote','pre code','table td'])
+    assert.ok(await el('.msg-bubble '+selector).count(),selector);
+  assert.equal(await el('.msg-bubble li').count(),2);
+  assert.equal(await el('.msg-bubble img,.msg-bubble script,.msg-bubble a[href^="javascript:"],.score-card').count(),0);
+  assert.match(await el('.msg-bubble').innerText(),/<img src=x/);
+  assert.deepEqual(posts,[]);
+});
+
+test('Markdown 在中文标点后紧接正文时加粗，网页列表、点评和原文切换一致',async t=>{
+  const item='**外貌：**蓝紫渐变长发。';
+  const text=item+'\n**性格：**热情。';
+  const run=answerRun(text,[['ul',0,text.length],['li',0,item.length],['li',item.length+1,text.length]]);
+  run.review={status:'done',text:'**点评：**很有趣。'};
+  const {el,posts}=await panel(t,{runs:[run]});
+  const bubble=el('.msg-bubble');
+  assert.deepEqual(await bubble.locator('li strong').allTextContents(),['外貌：','性格：']);
+  assert.equal(await el('.cat-review strong').innerText(),'点评：');
+  await el('.reply-source').click();
+  assert.equal(await bubble.textContent(),text);
+  await el('.reply-source').click();
+  assert.equal(await bubble.locator('strong').count(),2);
+  assert.doesNotMatch(await bubble.innerText(),/\*\*/);
+  assert.deepEqual(posts,[]);
+});
+
+test('行内引用可悬停、键盘聚焦并打开来源，普通数字与原文不变',async t=>{
+  const text='🌊第 4 年，-2。来源-4-6-11，普通文本。';
+  const start=text.indexOf('-4');
+  const url='https://example.org/article?x=1&y=2';
+  const title='来源 <img src=bad> "测试"';
+  const run=answerRun(text,[
+    ['cite',start,start+2,url,title],
+    ['cite',start+2,start+4,'https://example.net/',''],
+    ['cite',start+4,start+7,'javascript:alert(1)',''],
+    ['cite',text.indexOf('普通'),text.indexOf('普通')+2,url,'']]);
+  run.messages[0].speaker='deepseek';
+  const {el,page,posts}=await panel(t,{runs:[run]});
+  const links=el('a.answer-cite'),tip=el('.answer-source');
+  assert.deepEqual(await el('.answer-cite').allTextContents(),['4','6','11']);
+  assert.equal(await links.count(),2);
+  assert.equal(await links.first().getAttribute('href'),url);
+  assert.equal(await links.first().getAttribute('target'),'_blank');
+  assert.match(await links.first().getAttribute('rel'),/noopener/);
+  assert.match(await el('.msg-bubble').innerText(),/第 4 年，-2。/);
+  await links.first().hover();
+  assert.equal(await tip.textContent(),title+'\nexample.org');
+  assert.equal(await el('.answer-source img').count(),0);
+  await el('.stream').dispatchEvent('scroll');
+  assert.equal(await tip.count(),1);
+  await page.keyboard.press('Escape');
+  assert.equal(await tip.count(),0);
+  await page.mouse.move(0,0);
+  await links.last().focus();
+  assert.equal(await tip.innerText(),'example.net');
+  await page.setViewportSize({width:360,height:760});
+  await links.first().hover();
+  assert.ok(await tip.evaluate(t=>t.getBoundingClientRect().right<=innerWidth && t.getBoundingClientRect().left>=0));
+  await el('.reply-source').click();
+  assert.equal(await el('.msg-bubble').textContent(),text);
+  assert.equal(await links.count(),0);
+  await el('.reply-source').click();
+  assert.equal(await links.count(),2);
+  // The entire context is offline. Intercept only the mock destination.
+  await page.context().route(url,route=>route.fulfill({contentType:'text/html',body:'<title>source</title>'}));
+  const opened=page.context().waitForEvent('page',{timeout:4000});
+  await links.first().click();
+  const source=await opened;
+  await source.waitForLoadState();
+  assert.equal(source.url(),url);
+  assert.equal(await source.title(),'source');
+  assert.equal(await source.evaluate(()=>window.opener===null && !document.referrer),true);
+  await source.close();
+  assert.deepEqual(posts,[]);
+});
+
+test('排版详情晚到和历史轮询不会退出原文，切回排版可用本轮结构',{timeout:15000},async t=>{
+  const text='**原文**';
+  const run=answerRun(text,[['card',0,text.length]]);
+  run.revision='1'.repeat(64);
+  run.messages[0].has_frames=true;
+  const {el,page,state}=await panel(t,{connected:true});
+  const detail=pending();
+  const frame={start:0,end:text.length,width:260,height:30,
+    styles:[{display:'flex'}],tree:['section',0,[['text',0,text.length]]]};
+  await page.route(home+'/api/runs/'+run.id,route=>detail.release(route),{times:1});
+  state.runs.push(run);
+  const refresh=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await refresh();
+  await el('.reply-source').click();
+  const route=await detail.wait;
+  await route.fulfill({json:{id:run.id,messages:[{...run.messages[0],frames:[frame]}]}});
+  // Wait for an actual redraw to check the selected display mode.
+  state.runs.push({...answerRun('另一局'),id:'20261214-121212'});
+  await refresh();
+  await el('[data-run="20261214-121212"]').waitFor({state:'attached'});
+  assert.equal(await el('.reply-source').getAttribute('aria-pressed'),'true');
+  assert.equal(await el('.msg-bubble').textContent(),text);
+  await el('.reply-source').click();
+  await el('.msg-bubble .web-native section').waitFor();
+  assert.equal(await el('.msg-bubble').textContent(),text);
+});
+
+test('普通 Markdown 保留代码、转义星号和未闭合标记',async t=>{
+  const text='**要点：**正文\n\n`**代码：**示例`\n\n\\*\\*原样\\*\\*\n\n**未闭合';
+  const {el}=await panel(t,{runs:[answerRun(text)]});
+  assert.deepEqual(await el('.msg-bubble strong').allTextContents(),['要点：']);
+  assert.equal(await el('.msg-bubble code').innerText(),'**代码：**示例');
+  assert.match(await el('.msg-bubble').innerText(),/\*\*原样\*\*[\s\S]*\*\*未闭合/);
+});
+
+test('本地 KaTeX 解析两种分隔符，代码保留原样且公式不能请求外部图片',async t=>{
+  const text=['行内 $x_i$ 与 \\(x^2\\)。','$$\\sum_{k=1}^{n} k$$','\\[\\frac{1}{2}\\]',
+    '`$x^2$`','```tex\n\\(y\\)\n```','\\(\\includegraphics{https://example.org/a.png}\\)'].join('\n\n');
+  const {el,page}=await panel(t,{runs:[answerRun(text)]});
+  const bubble=el('.msg-bubble');
+  assert.deepEqual((await bubble.locator('.katex annotation').allTextContents()).slice(0,4).map(s=>s.trimEnd()),
+    ['x_i','x^2','\\sum_{k=1}^{n} k','\\frac{1}{2}']);
+  assert.equal(await bubble.locator('.katex-display').count(),2);
+  assert.equal(await bubble.locator('img,script,iframe').count(),0);
+  assert.match(await bubble.locator('pre').textContent(),/\\\(y\\\)/);
+  await page.setViewportSize({width:360,height:760});
+  assert.ok(await bubble.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+});
+
+test('旧记录按官网公式边界仅显示一份，缺卡片外层时保留同轮其他表格及原文',async t=>{
+  const prefix='🐟甲', tex='Y=X\\oplus U';
+  const text=prefix+'Y=X⊕U'+tex+'。\n维度\t结果\n评测\t通过\n甲\n3/5\n乙\n1/5\n累计成绩\n4/10';
+  const a=text.indexOf(tex),end=a+tex.length,table=text.indexOf('维度'),stop=text.indexOf('\n甲\n');
+  const run=answerRun(text,[['math',prefix.length,end,a,end],['math',0,1,0,88],
+    ['table',table,stop],['tr',table,stop],['td',table,stop],
+    ...['3/5','1/5'].map((row,i)=>['bar',text.indexOf(row),text.indexOf(row),i?20:60,null])]);
+  const {el}=await panel(t,{runs:[run]});
+  assert.deepEqual(await el('.msg-bubble .katex annotation').allTextContents(),[tex]);
+  assert.equal(await el('.msg-bubble table').count(),1);
+  assert.equal(await el('.score-card meter').count(),2);
+  assert.equal(await el('.msg-bubble meter').count(),2);
+  assert.doesNotMatch(await el('.msg-bubble').evaluate(node=>node.firstElementChild.firstChild.textContent),/Y=X/);
+  await el('.reply-source').click();
+  assert.equal(await el('.msg-bubble').textContent(),text);
+});
+
+test('旧记录的总分、分项、说明和制表符表格在原位呈现，窄屏不撑破气泡',async t=>{
+  const rows = ['推理','建模','算法','判断'].map((name,i)=>name+'\n\n'+[12,6,10,18][i]+'/20').join('\n\n\n\n');
+  const text='前文。\n阶段测试（四项）57.5%\n\n46/80 分\n\n'+rows+'\n\n\n\n\n下一项尚未进行，不计入总分。\n随后是验收表。\n维度\n\t评价\n\t\n计算\n\t待改进\n\t\n推理\n\t良好\n\t\n\n后文。';
+  const run=answerRun(text);
+  const {page,el,posts}=await panel(t,{runs:[run]});
+  const card=el('.score-card');
+  assert.equal(await card.count(),1);
+  assert.match(await card.innerText(),/阶段测试（四项）/);
+  assert.equal(await card.locator('.score-percent').textContent(),'57.5%');
+  assert.match(await card.locator('.score-note').textContent(),/不计入总分/);
+  assert.deepEqual(await card.locator('meter').evaluateAll(ms=>ms.map(m=>m.value/m.max)),[.6,.3,.5,.9]);
+  assert.deepEqual(await el('.msg-bubble th').allTextContents(),['维度','评价']);
+  assert.deepEqual(await el('.msg-bubble td').allTextContents(),['计算','待改进','推理','良好']);
+  assert.match(await el('.msg-bubble').innerText(),/前文。[\s\S]+随后是验收表。[\s\S]+后文。/);
+  for(const width of [1366,390,320]){
+    await page.setViewportSize({width,height:720});
+    assert.ok(await card.evaluate(c=>c.scrollWidth<=c.clientWidth+1));
+    assert.ok(await el('.msg-bubble').evaluate(c=>c.scrollWidth<=c.clientWidth+1));
+  }
+  assert.equal(run.messages[0].text,text);
+  assert.deepEqual(posts,[]);
+});
+
+test('总分在末尾仍识别分项；不把普通分数和不一致的数据画成评分卡',async t=>{
+  const rows='逻辑\n\n12/20\n\n\n\n概率\n\n6/20\n\n\n\n代码\n\n10/20';
+  const text=rows+'\n\n\n\n\n当前累计成绩\n\n28/60\n\n\n下一轮。\n普通分数 1/2 和 3/4。\n成绩50%\n10/20 分\n甲\n15/10\n乙\n5/10';
+  const {el}=await panel(t,{runs:[answerRun(text)]});
+  assert.equal(await el('.score-card').count(),1);
+  assert.equal(await el('.score-card meter').count(),3);
+  assert.match(await el('.score-card').innerText(),/28\/60/);
+  assert.match(await el('.msg-bubble').innerText(),/1\/2 和 3\/4/);
+});
+
+test('只用公开文字的结构位置绘制网页卡片，未知标签和非法颜色不能注入页面',async t=>{
+  const text='验收报告\n当前进度\n已完成七项\n后文';
+  const layout=[['h2',0,4],['card',5,15],['bar',15,15,70,0x209876],['script',0,4],
+    ['bar',15,15,90,'red;background:url(https://example.org)']];
+  const {el}=await panel(t,{runs:[answerRun(text,layout)]});
+  assert.equal(await el('.msg-bubble h2').textContent(),'验收报告');
+  assert.equal(await el('.answer-card meter').count(),1);
+  assert.equal(await el('.answer-card meter').evaluate(m=>m.value/m.max),.7);
+  assert.equal(await el('.msg-bubble script,.msg-bubble [style*="url("]').count(),0);
+  assert.match(await el('.msg-bubble').innerText(),/后文/);
 });
 
 test('未安装渲染依赖时在开始前说明只能发台词，原文件选择仍可用',async t=>{

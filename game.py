@@ -77,6 +77,7 @@ def play(driver, record, first, second, limit, timeout):
         if not staged or not staged[0].strip():
             return False
         text = staged[0].strip()
+        runs.bind_driver(record, driver)
         if sealed:
             previous = ""
             votes.append((player.name.lower(), text, correct(text, opponent.name.lower())))

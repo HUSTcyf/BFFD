@@ -1468,6 +1468,8 @@ def run(
         with session as driver:
             if not driver.prepare(starter, other):
                 return False
+            if mode == "browser":
+                driver.on_thread = lambda *args: _runs.save_thread(rec, *args)
             if game:
                 ok = match.play(driver, rec, starter, other, max_rounds, wait_timeout)
             else:
@@ -1535,18 +1537,23 @@ class PhoneSession:
 
 def _forward_reply(driver, rec, recipient, text, files, **kwargs):
     """附件提交只试一次。明确没点发送和点击结果未知必须分开保存。"""
-    if not files:
-        return driver.submit(recipient, text, **kwargs)
     import runs
     from pc_browser import UploadBlocked
 
+    if files:
+        kwargs["attachments"] = files
+    # 提交指令发出后，扩展可能在回执返回前断开。只记录提问摘要，
+    # 仍在填写或校验附件时中止的任务不进入等回复状态。
+    if rec.get("mode") == "browser" and len(rec.get("threads", {})) == 2:
+        kwargs["on_submitting"] = lambda: runs.expect_reply(rec, text)
     try:
-        if not driver.submit(recipient, text, attachments=files, **kwargs):
+        if not driver.submit(recipient, text, **kwargs):
             return False
     except UploadBlocked:
-        runs.sticker_blocked(rec)
+        if files:
+            runs.sticker_blocked(rec)
         raise
-    runs.sticker_submitted(rec)
+    runs.forwarded(rec, text, sticker=bool(files))
     return True
 
 
@@ -1572,24 +1579,21 @@ def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
             print("  [恢复] 正在核对两个官网的原会话，不新建对话。")
         with BrowserSession() as driver:
             extra = driver.restore(plan)
-            if extra and (not extra.strip() or contains_notes(extra)):
-                raise ValueError("无法分离官网回复中的非公开内容")
-            rec = _runs.reopen(source, extra, driver.threads, limit, auto, suggests_end=driver.recovered_vote)
+            rec = _runs.reopen(source, extra, driver.threads, limit, auto, suggests_end=driver.recovered_vote,
+                               thread_ids=getattr(driver, "thread_ids", None))
+            driver.on_thread = lambda *args: _runs.save_thread(rec, *args)
             last = rec["messages"][-1]
-            done = auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:])
-            sticker, files = sticker_service.prepare(rec, last["speaker"],last["round"],last["text"],
-                                                     forward=not done and last["round"] < limit)
+            agreed = auto and last["round"] >= 2 and all(m.get("suggests_end") is True for m in rec["messages"][-2:])
+            reason = "converged" if agreed else "max_rounds" if last["round"] == limit else ""
+            sticker, files = sticker_service.prepare(rec, last["speaker"], last["round"], last["text"], forward=not reason)
             if sticker:
                 last["sticker"] = sticker
             if extra:
                 print(f"  [恢复] 已从官网核对并补回第 {last['round']} 轮，不重复发送。")
-            if done:
-                rec["end_reason"] = "converged"
-                print("  [恢复] 已核对双方的收尾建议，对话已收敛，不再转发。")
-                ok = True
-                return True
-            if last["round"] == limit:
-                rec["end_reason"] = "max_rounds"
+            if reason:
+                rec["end_reason"] = reason
+                if agreed:
+                    print("  [恢复] 已核对双方的收尾建议，对话已收敛，不再转发。")
                 ok = True
                 return True
             closing = Convergence(enabled=auto, use_memory=False, share_topic=True, stickers=rec.get("stickers",False))
@@ -1602,7 +1606,7 @@ def resume(record_id: str, limit: int, timeout: float, auto: bool) -> bool:
                                          resuming=not pending_peer)
             if pending_peer:
                 # 恢复采用新收尾约定，后手的首条提问不能按先手原来的标记核对。
-                _runs.expect_opening(rec, prompt, strict=True)
+                _runs.expect_reply(rec, prompt, strict=True)
             print(f"  [恢复] 从第 {start}/{limit} 轮继续 · {a.name}，不读写记忆。")
             if not _forward_reply(driver, rec, a, prompt, files):
                 return False
@@ -1640,7 +1644,7 @@ def _run_conversation(driver, rec, topic, starter, other, max_rounds, use_memory
 
     if rec.get("mode") == "browser":
         import runs as _runs
-        _runs.expect_opening(rec, seed_text)
+        _runs.expect_reply(rec, seed_text)
     if not driver.submit(starter, seed_text, first=True):
         print("种子发送失败，退出")
         return False
@@ -1657,7 +1661,10 @@ def _continue_conversation(driver, rec, a, b, closing, last_injected, first_roun
     for r in range(first_round, max_rounds + 1):
         print(f"\n===== 第 {r}/{max_rounds} 轮 =====")
 
-        print(f"  [wait] 等 {a.name} 生成完...")
+        if rec.get("mode") == "browser":
+            print(f"  [wait] 等待 {a.name} 本轮回复…")
+        else:
+            print(f"  [wait] 等 {a.name} 生成完...")
         staged = driver.receive(a, b, wait_timeout, last_injected, closing, max_rounds - r)
         if staged is None:
             print("  [relay] 失败，中止")
@@ -1678,10 +1685,11 @@ def _continue_conversation(driver, rec, a, b, closing, last_injected, first_roun
         summaries[speaker] = decision.summary
         reason = "converged" if decision.converged else "max_rounds" if r == max_rounds else ""
         # 一旦核对到完整正文，先落盘再转发。对端发送失败时也能从这一轮恢复。
-        if isinstance(getattr(driver, "threads", None), dict) and driver.threads:
-            rec["threads"] = dict(driver.threads)
+        _runs.bind_driver(rec, driver)
         sticker, files = sticker_service.prepare(rec,speaker,r,decision.text,forward=not reason)
         _runs.add_message(rec, speaker, decision.text, r, sticker=sticker,
+                          layout=getattr(driver, "layout", None) if pasted.startswith(decision.text) else None,
+                          frames=getattr(driver, "frames", None) if pasted.startswith(decision.text) else None,
                           suggests_end=decision.suggests_end, end_reason=reason)
         if reason:
             # 收尾和末轮只在发言端读取，没有对端草稿，也不再切 App。

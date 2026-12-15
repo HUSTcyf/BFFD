@@ -1,5 +1,6 @@
 import { ChatTab, WebError, checkFiles, providers } from './driver.mjs';
-import { resumeExisting, threadKey } from './resume.mjs';
+import { resumeExisting, threadId, threadKey } from './resume.mjs';
+import { archive } from './archive.mjs';
 
 // Reuse a unique matching page in the paired Chrome window.
 // Private history lookups never take over the user's new-chat/login tabs.
@@ -50,6 +51,23 @@ export function workspace(context, notify = () => {}) {
     staged = null;
     clearTimeout(expiry);
     if (!['send','read'].includes(cmd.op)) opening = null;
+    if (cmd.op==='archive') {
+      prepared=false;
+      return archive(context,cmd);
+    }
+    if (cmd.op==='viewThread') {
+      prepared=false;
+      const prefix=cmd.site==='gemini' ? '/app/' : providers[cmd.site]?.prefix;
+      if (!prefix || !/^[A-Za-z0-9_-]{1,128}$/.test(cmd.id)) throw new WebError('官网会话 ID 无效');
+      const page=context.pages().find(p=>p.site===cmd.site && threadId(cmd.site,p.url())===cmd.id);
+      if (page) {
+        const info=await page.document();
+        if (!info.doc || threadId(cmd.site,info.url)!==cmd.id)
+          throw new WebError('原会话页面正在变化，请稍后再打开。');
+        await page.call('focus',{doc:info.doc,foreground:true});
+      } else await context.call({op:'create',site:cmd.site,path:prefix+cmd.id,active:true});
+      return {};
+    }
     if (cmd.op === 'stage') {
       prepared = false;
       checkFiles(cmd.attachments,5,12);
@@ -72,7 +90,7 @@ export function workspace(context, notify = () => {}) {
       for (const [site,tab] of homes)
         if (tab.page === tabs.get(site).page) tab.used = true;
       prepared = firstSend = true;
-      return {extra:restored.extra,threads:restored.threads,suggestsEnd:restored.suggestsEnd};
+      return {extra:restored.extra,threads:restored.threads,threadIds:restored.threadIds,suggestsEnd:restored.suggestsEnd};
     }
     if (cmd.op === 'gemini' || cmd.op === 'login' && cmd.site === 'gemini' && context.sitePage) {
       const login = cmd.op === 'login';
@@ -90,7 +108,7 @@ export function workspace(context, notify = () => {}) {
       host.used = true;
       await host.send(cmd.text,cmd.attachments);
       const text = await host.read(cmd.timeout, appChoice => notify({progress: {appChoice}}));
-      return {text, links:host.links || []};
+      return {text,links:host.links || [],threadId:threadId('gemini',host.page.url())};
     }
     if (cmd.op === 'login') {
       prepared = false;
@@ -158,13 +176,29 @@ export function workspace(context, notify = () => {}) {
       const files = opening?.sites.delete(cmd.site)
         ? [...opening.files,...(cmd.attachments || [])] : cmd.attachments;
       if (!opening?.sites.size) opening = null;
-      await tab.send(cmd.text,files);
+      await tab.send(cmd.text,files,cmd.reportSubmit===true ?
+        () => notify({progress:{stage:'submitting'}}) : undefined);
       return files?.length ? {uploaded:files.length} : {};
     }
     if (cmd.op === 'read') {
-      const text = await tab.read(cmd.timeout);
+      const address=()=>({thread:threadKey(cmd.site,tab.page.url()),threadId:threadId(cmd.site,tab.page.url())});
+      let pinned;
+      // An echoed question proves the destination even if the answer later
+      // times out. A provisional URL or a previous answer cannot pin it.
+      const text = await tab.read(cmd.timeout, undefined, cmd.reportStage===true ? progress=>{
+        if (['response','actions','answer'].includes(progress.stage)) {
+          const current=address();
+          if (current.threadId) pinned??=current;
+          Object.assign(progress,pinned);
+        }
+        notify({progress});
+      } : undefined);
+      if (pinned && pinned.thread!==address().thread)
+        throw new WebError('读回时原会话地址已变化，请核对本轮回复。不会自动重发。');
       if (resumeNext) resumeNext = cmd.site === 'deepseek' ? 'chatgpt' : 'deepseek';
-      return {text,thread:threadKey(cmd.site,tab.page.url())};
+      return {text,...address(),
+        ...(tab.layout && {layout:tab.layout}),
+        ...(tab.frames && {frames:tab.frames})};
     }
     throw new WebError('未知的网页操作');
   }

@@ -7,13 +7,21 @@ const normalize = s => s.normalize('NFKC').replace(/[\s\u200b\ufeff]+/gu, '');
 const fingerprint = s => createHash('sha256').update(s).digest('hex');
 const cleanTitle = s => normalize(s).replace(/[？?。!！]+$/u, '');
 
-function threadURL(site, raw) {
+export function threadURL(site, raw) {
   const url = new URL(raw);
-  const {home,prefix} = providers[site];
   const path = url.pathname.replace(/\/$/,'');
+  if (site==='gemini') {
+    return url.origin==='https://gemini.google.com' && !url.username && !url.password &&
+      /^\/(?:u\/\d+\/)?app\/[a-zA-Z0-9_-]{1,128}$/.test(path) ? url.origin+path : '';
+  }
+  const {home,prefix} = providers[site];
   if (url.origin !== home || url.username || url.password || !path.startsWith(prefix) ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(path.slice(prefix.length))) return '';
   return home + path;
+}
+
+export function threadId(site, raw) {
+  return threadURL(site,raw).split('/').at(-1);
 }
 
 export function threadKey(site, raw) {
@@ -44,12 +52,21 @@ function isHome(page, site) {
     (pathname === '/' || (site === 'deepseek' && /^\/a\/chat\/?$/.test(pathname)));
 }
 
-async function locate(context, site, {topic,threads={},op,firstOnly}, opening) {
-  const {home} = providers[site];
+async function locate(context, site, {topic,threads={},threadIds={},op,firstOnly}, opening) {
+  const {home,prefix} = providers[site];
   const expected = threads[site];
   const pages = context.pages().filter(p => !p.isClosed() && p.url().startsWith(home + '/'));
   const chats = pages.filter(p => threadURL(site,p.url()));
   const candidates = chats.filter(p => !expected || threadKey(site,p.url()) === expected);
+  // Only an explicit continue may reopen a closed page. Sync stays local
+  // to the already open tabs, and the normal Q/A checks still follow.
+  if (!candidates.length && op==='resume' && expected && threadIds[site] && context.sitePage) {
+    const link=home+prefix+threadIds[site];
+    if (threadKey(site,link)!==expected) fail(site,'原会话 ID 与记录不一致');
+    const page=await context.sitePage(site,link);
+    await page.waitForSelector();
+    candidates.push(page);
+  }
   if (firstOnly) {
     if (!candidates.length) fail(site,'请在已连接的 Chrome 窗口打开这次提问的原会话');
     if (candidates.length > 1) fail(site,expected ? '原会话重复打开，请只保留一个副本' :
@@ -125,8 +142,9 @@ function publicPart(text) {
 
 const side = site => site === 'deepseek' ? 'D' : 'G';
 
-function ruleToken(site, prompt) {
-  const header = prompt.split('【对方发言】')[0];
+function ruleToken(site, pairs) {
+  const rules = pairs.findLast((pair,i)=>!i || pair.prompt.startsWith('【恢复对话】'));
+  const header = rules.prompt.split('【对方发言】')[0];
   const start = header.lastIndexOf('【本次对话约定】');
   if (start < 0) return '';
   const marker = header.slice(start).match(/〔建议结束-([DG])([A-F0-9]{4})〕/);
@@ -141,8 +159,7 @@ function stagedDraft(cmd, sender, pairs) {
   if (!Array.isArray(parts) || !parts.length || parts.length>3 || !parts.every(s=>typeof s==='string') ||
       file?.type!=='image/png' || file.name!=='bffd-'+sender+'-'+count+'.png') return;
   checkFiles([file],1,1);
-  const rules=pairs.findLast((pair,i)=>!i || pair.prompt.startsWith('【恢复对话】'));
-  const token=rules && ruleToken(sender,rules.prompt);
+  const token=ruleToken(sender,pairs);
   if (parts.length>1 && !token) return;
   const text=parts.join(token);
   const reply=cmd.turns.at(-1);
@@ -152,12 +169,10 @@ function stagedDraft(cmd, sender, pairs) {
 
 // A recovered message can be the second vote. Keep only the vote, never
 // export the private notes or the token. Match the latest rules for this side.
-function recoveredVote(site, pairs) {
-  const applicable = pairs.findLast((pair,i)=>!i || pair.prompt.startsWith('【恢复对话】'));
-  const token = ruleToken(site, applicable.prompt);
+function recoveredVote(site, pairs, extra) {
+  const token = ruleToken(site, pairs);
   if (!token) return false;
-  const answer = pairs.at(-1).answer;
-  const footer = answer.slice(publicPart(answer).length).trim();
+  const footer = pairs.at(-1).answer.slice(extra.length).trim();
   const [marker,...notes] = footer.split('\n');
   if (marker.trim() !== '〔建议结束-' + side(site) + token + '〕') return false;
   return notes.every(line => !line.trim() ||
@@ -166,12 +181,13 @@ function recoveredVote(site, pairs) {
 
 // Only the wrappers written by BFFD may surround the expected text. A
 // different prompt can end with the same words (e.g. 不同意 vs 同意).
-function matchesPrompt(text, expectedText, first, topic) {
+function matchesPrompt({topic,turns,pendingPrompt}, text, index) {
   const prompt = normalize(text);
-  const expected = normalize(expectedText);
+  if (index===turns.length && pendingPrompt && fingerprint(prompt)!==pendingPrompt) return false;
+  const expected = normalize(index ? turns[index-1] : topic);
   if (prompt === expected) return true;
   const rules = '【本次对话约定】';
-  if (!first) {
+  if (index) {
     const suffix = '【对方发言】' + expected;
     if (!prompt.endsWith(suffix)) return false;
     const header = prompt.slice(0, -suffix.length);
@@ -189,6 +205,80 @@ function matchesPrompt(text, expectedText, first, topic) {
   return prompt.endsWith(seed) || prompt.includes(seed + rules);
 }
 
+function matchesAnswer(pair,saved) {
+  const expected=normalize(saved);
+  return [pair.answer,pair.legacyAnswer].some(text=>text && normalize(publicPart(text))===expected);
+}
+
+function matchesSaved(cmd, pair, index) {
+  return matchesPrompt(cmd,pair.prompt,index) && matchesAnswer(pair,cmd.turns[index]);
+}
+
+// With a virtual list, a new pair can replace an old one without changing
+// the DOM row count. Only two pinned threads can prove a missing prefix.
+// The first visible pair must match one unique, already saved Q/A position.
+function historyOffsets(cmd, snapshots, other) {
+  const {starter,topic,turns,threads={}} = cmd;
+  const offsets = {deepseek:0,chatgpt:0};
+  if (cmd.firstOnly || cmd.pendingPrompt || cmd.stagedSticker || !threads[starter] || !threads[other])
+    return offsets;
+  for (const site of [starter,other]) {
+    const first = snapshots[site][0];
+    const matches = [];
+    for (let i=site===starter ? 0 : 1; i<turns.length; i+=2) {
+      if (matchesSaved(cmd,first,i)) matches.push(Math.floor(i/2));
+    }
+    if (matches.length === 1) offsets[site] = matches[0];
+  }
+  // Every omitted public answer must be checked below as the other site's
+  // full input. Never skip a gap in the middle, or trust two partial lists.
+  if (offsets[starter] && offsets[other]) fail(starter,'两边都缺少前文，请向上滚动加载原会话');
+  if (offsets[starter]) {
+    const opening = normalize(snapshots[other][0].prompt);
+    if (!opening.startsWith(normalize('【本轮主题】'+topic+'【本次对话约定】')))
+      fail(other,'原题和开场约定未能核对，请加载原会话前文');
+  }
+  return offsets;
+}
+
+// The run counter already identifies the two possible positions of the
+// recipient. Never derive the round number from the size of a virtual list.
+function checkLatest(cmd, snapshots, sender, recipient) {
+  const {turns,pendingPrompt,awaitingReply}=cmd;
+  const n=turns.length;
+  const [source]=snapshots[sender], [target]=snapshots[recipient];
+  if (!matchesSaved(cmd,source,n-1)) fail(sender,'最新问答与本地末轮不匹配');
+  const previous=matchesSaved(cmd,target,n-2);
+  if (matchesPrompt(cmd,target.prompt,n)) {
+    if (previous) fail(recipient,'末轮与上一条问答相同，无法确认是否有新回答');
+    return target;
+  }
+  if (!previous) fail(recipient,'最新提问或回答与本轮不匹配');
+  if (awaitingReply || pendingPrompt) fail(recipient,'本轮已提交或提交结果待确认，仍只看到上一条回答，请核对原页底部');
+}
+
+function checkHistory(cmd, snapshots, other) {
+  const {starter,turns}=cmd;
+  const offsets = historyOffsets(cmd,snapshots,other);
+  const count = Object.keys(snapshots).reduce((n,site)=>n+offsets[site]+snapshots[site].length,0);
+  if (cmd.firstOnly===true && count !== 1) fail(starter,'首轮核对要求原会话只有一条提问和一条完整回复');
+  if (count < turns.length || count > turns.length+1) throw new WebError('官网进度与本地记录不符。未发送。');
+  for (let i=0; i<count; i++) {
+    const site = i%2 ? other : starter;
+    const index = Math.floor(i/2)-offsets[site];
+    if (index < 0) {
+      // The following iteration verifies the forwarded text against turns[i].
+      if (i>=turns.length || i+1>=count) fail(site,'缺失的前文无法由另一方核对');
+      continue;
+    }
+    const pair = snapshots[site][index];
+    if (!pair) fail(site,'官网轮次不匹配');
+    if (!matchesPrompt(cmd,pair.prompt,i)) fail(site,'原题或上一轮发言不匹配，请选中对应的原会话');
+    if (i===turns.length) return pair;
+    if (!matchesAnswer(pair,turns[i])) fail(site,'官网回复与本地记录不符');
+  }
+}
+
 // This function receives only public local messages. The website's prompts,
 // memory and unrelated turns never leave the worker or enter logs.
 export async function resumeExisting(context, cmd) {
@@ -197,8 +287,8 @@ export async function resumeExisting(context, cmd) {
   try {
     const result = await verifyPair(context, cmd, tabs);
     keep = cmd.op !== 'sync';
-    const {extra,threads,suggestsEnd} = result;
-    return keep ? result : {extra,threads,suggestsEnd};
+    const {extra,threads,threadIds,suggestsEnd} = result;
+    return keep ? result : {extra,threads,threadIds,suggestsEnd};
   } finally {
     if (!keep) {
       for (const tab of tabs.values()) await tab.adapter?.dispose().catch(()=>{});
@@ -219,8 +309,10 @@ async function verifyPair(context, cmd, tabs) {
       (!turns.length && cmd.op !== 'sync'))) throw new WebError('请先核对首轮，确认后再继续对话');
   const recipient = turns.length%2 ? other : starter;
   const sender = recipient===starter ? other : starter;
-  const staged = !firstOnly && turns.length>=2 && cmd.stagedSticker &&
-    sites.every(site=>/^[0-9a-f]{64}$/.test(threads[site]));
+  const pinned = !firstOnly && turns.length>=2 && sites.every(site=>/^[0-9a-f]{64}$/.test(threads[site]));
+  const staged = pinned && cmd.stagedSticker;
+  const latest = pinned && !staged && cmd.latest===true;
+  if (cmd.latest && !latest && !staged) throw new WebError('核对最新回答需要两个已绑定的原会话。未发送。');
   // Read the previous speaker first so the original agreement is available.
   const checking = firstOnly ? [starter] : staged ? [sender,recipient] : [starter,other];
   let opening;
@@ -232,45 +324,31 @@ async function verifyPair(context, cmd, tabs) {
     if (!keys[site] || (threads[site] && keys[site] !== threads[site])) fail(site,'原会话地址不符');
     const draft=staged && site===recipient && snapshots[sender].length===Math.ceil(turns.length/2)
       ? stagedDraft(cmd,sender,snapshots[sender]) : undefined;
-    snapshots[site] = await tab.attachExisting({draft});
+    // Only the already identified DeepSeek document may reveal missing history.
+    const minRows = !latest && site === 'deepseek' && threads[site]
+      ? 2 * Math.floor((turns.length + Number(site === starter)) / 2) : 0;
+    snapshots[site] = await tab.attachExisting({draft,minRows,latest});
     // Round 2 may already be on the site when the reader fails. Only an
     // identified first thread with the exact public turn can identify its peer.
     if (!firstOnly && !cmd.pendingPrompt && site === starter && threads[starter] &&
         !threads[other] && turns.length === 1 && snapshots[starter].length === 1) {
-      const [{prompt,answer}] = snapshots[starter];
-      if (!matchesPrompt(prompt,topic,true) || normalize(publicPart(answer)) !== normalize(turns[0]))
-        fail(site,'原题或官网回复与本地记录不符');
-      const token = ruleToken(starter,prompt);
+      if (!matchesSaved(cmd,snapshots[starter][0],0)) fail(site,'原题或官网回复与本地记录不符');
+      const token = ruleToken(starter,snapshots[starter]);
       if (token) opening = {topic,reply:turns[0],marker:'〔建议结束-' + side(other) + token + '〕'};
     }
   }
-  const count = checking.reduce((n,site)=>n+snapshots[site].length,0);
-  if (firstOnly && count !== 1) fail(starter,'首轮核对要求原会话只有一条提问和一条完整回复');
-  if (count < turns.length || count > turns.length+1) throw new WebError('官网进度与本地记录不符。未发送。');
-  let extra = '';
-  let suggestsEnd = false;
-  for (let i=0; i<count; i++) {
-    const site = i%2 ? other : starter;
-    const pair = snapshots[site][Math.floor(i/2)];
-    if (!pair) fail(site,'官网轮次不匹配');
-    if (!matchesPrompt(pair.prompt, i ? turns[i-1] : topic, i === 0, topic) ||
-        (i === turns.length && cmd.pendingPrompt && fingerprint(normalize(pair.prompt)) !== cmd.pendingPrompt))
-      fail(site,'原题或上一轮发言不匹配，请选中对应的原会话');
-    if (i < turns.length) {
-      if (normalize(publicPart(pair.answer)) !== normalize(turns[i])) fail(site,'官网回复与本地记录不符');
-    } else {
-      extra = publicPart(pair.answer);
-      suggestsEnd = recoveredVote(site,snapshots[site]);
-      if (!extra || /〔(?:轮末记忆|建议结束)-|(?:角色|设定|事件|风格)\s*[|｜丨].+[|｜丨]/.test(extra))
-        fail(site,'最后一条回复含无法分离的记忆或控制标记');
-    }
-  }
+  const pair = latest ? checkLatest(cmd,snapshots,sender,recipient) : checkHistory(cmd,snapshots,other);
+  const extra = pair ? publicPart(pair.answer) : '';
+  if (pair && (!extra || /〔(?:轮末记忆|建议结束)-|(?:角色|设定|事件|风格)\s*[|｜丨].+[|｜丨]/.test(extra)))
+    fail(recipient,'最后一条回复含无法分离的记忆或控制标记');
+  const suggestsEnd = !!pair && recoveredVote(recipient,snapshots[recipient],extra);
   await wait(800);
   for (const [site,tab] of tabs) {
     const second = await tab.evaluate({op:'history'});
     if (second.status !== 'history' || JSON.stringify(second.turns) !== JSON.stringify(snapshots[site]) ||
         threadKey(site,tab.page.url()) !== keys[site]) fail(site,'核对期间页面或消息发生变化');
   }
+  const threadIds=Object.fromEntries([...tabs].map(([site,tab])=>[site,threadId(site,tab.page.url())]));
   if (firstOnly && cmd.op === 'resume') await preparePeer(context,other,tabs);
-  return {tabs,extra,suggestsEnd,threads:keys, next:count%2 ? other : starter};
+  return {tabs,extra,suggestsEnd,threads:keys,threadIds,next:pair ? sender : recipient};
 }

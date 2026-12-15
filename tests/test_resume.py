@@ -9,6 +9,30 @@ from tests.fixtures import LocalCase, legacy
 
 
 class ResumeTests(LocalCase):
+    def test_pinned_relay_requires_a_new_reply_after_confirmed_submit(self):
+        record=dict(self.record,topic="周末去哪？",starter="deepseek",mode="browser",
+                    messages=[],threads=self.driver.threads)
+        runs.add_message(record,"user",record["topic"],0)
+        runs.add_message(record,"deepseek","去看书",1)
+        runs.add_message(record,"chatgpt","明天一起",2)
+        self.driver.submit.return_value=True
+        self.assertTrue(duel._forward_reply(self.driver,record,duel.DEEPSEEK,"只用于核对的完整问题",[]))
+        runs.finish(record,"failed")
+        saved=runs.get(record["id"])
+        plan=runs.resume_plan(saved)
+        self.assertTrue(plan["latest"])
+        self.assertTrue(plan["awaitingReply"])
+        self.assertRegex(plan["pendingPrompt"],"^[0-9a-f]{64}$")
+        self.assertNotIn("只用于核对",json.dumps(saved,ensure_ascii=False))
+        self.driver.restore.return_value=""
+        self.assertFalse(duel.resume(record["id"],12,20,True))
+        self.assertEqual(self.driver.submit.call_count,1)
+        self.assertEqual(runs.get(record["id"]),saved)
+        self.assertEqual(runs.sync_verified(saved,"周六去吧",self.driver.threads),3)
+        after=runs.resume_plan(runs.get(record["id"]))
+        self.assertNotIn("pendingPrompt",after)
+        self.assertFalse(after.get("awaitingReply"))
+
     def setUp(self):
         super().setUp()
         self.record = legacy()

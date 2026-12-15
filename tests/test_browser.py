@@ -22,6 +22,91 @@ from tests.fixtures import BrowserCase, FACTS, LINKS, READY, legacy
 
 
 class BrowserTests(BrowserCase):
+    def test_citations_are_bounded_to_original_number_with_http_source(self):
+        text = "🐟-4 参考11"
+        valid = ["cite",2,4,"https://example.org/article?x=1&y=2","网页标题"]
+        plain = ["cite",7,9,"",""]
+        message = {"text":text}
+        runs.attach_layout(message, [valid, plain, ["cite",5,7,"https://wrong.test/",""],
+                          ["cite",2,4,"javascript:alert(1)",""], ["cite",2,4,"https://x@bad.test/",""],
+                          ["cite",2,4,"https://bad.test:99999",""], ["cite",2,4,"","虚假标题"],
+                          ["cite",2,4,"https://bad.test/","长"*161], ["cite",2,4,[],None],
+                          ["cite",1,4,"https://bad.test/",""]], [])
+        self.assertEqual(message, {"text":text,"layout":[valid,plain]})
+        self.assertFalse(runs._resolved_layout(message) <= runs._resolved_layout({"layout":[plain]}))
+
+    def test_formula_ranges_use_utf16_and_must_stay_inside_the_actual_formula(self):
+        text = "🐟Y=X⊕UY=X\\oplus U"
+        end = len(text.encode("utf-16-le"))//2
+        message = {"text":text}
+        valid = ["math",2,end,7,end]
+        runs.attach_layout(message,[valid, ["math",2,end,0,end], ["math-block",2,end,7,end+1],
+                                    ["math",2,end,7,7], ["math",2,end,"tex",end],
+                                    ["math",2,end,7,"<b>"], ["math",2,end,True,end]],[])
+        self.assertEqual(message,{"text":text,"layout":[valid]})
+
+    def test_echo_pins_only_the_validated_id_before_read_timeout(self):
+        record = runs.start("题目", "chatgpt", 2, False, mode="browser")
+        runs.add_message(record,"user","题目",0)
+        key = hashlib.sha256(LINKS["chatgpt"].encode()).hexdigest()
+        window = pc_browser.BrowserSession()
+        window.on_thread = lambda *args: runs.save_thread(record,*args)
+        window.writer = io.StringIO()
+        window.reader = io.StringIO(''.join(json.dumps(line)+"\n" for line in [
+            {"progress":{"stage":"previous","thread":"b"*64,"threadId":"wrong"}},
+            {"progress":{"stage":"response","thread":key,"threadId":"unknown"}},
+            {"progress":{"stage":"actions","thread":key,"threadId":"abc-123"}},
+            {"ok":False,"error":"超时"}]))
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(pc_browser.BrowserError):
+            window.receive(duel.CHATGPT,duel.DEEPSEEK,30,"题目",None,2)
+        self.assertEqual(runs.get(record["id"])["thread_ids"], {"chatgpt":"abc-123"})
+        self.assertEqual(record["threads"], {"chatgpt":key})
+        self.assertNotIn("abc-123",out.getvalue())
+        self.assertEqual(len(record["messages"]),1)
+
+    def test_read_progress_is_fixed_metadata_and_cannot_consume_the_answer(self):
+        window=pc_browser.BrowserSession()
+        window.writer=io.StringIO()
+        window.reader=io.StringIO(''.join(json.dumps(line)+"\n" for line in [
+            {"progress":{"stage":"previous","hidden":True,"followed":True,"text":"私密文字"}},
+            {"progress":{"stage":"未知私密状态"}},{"progress":{"stage":"busy"}},
+            {"ok":True,"text":"最终内容","thread":"a"*64}]))
+        out=io.StringIO()
+        with redirect_stdout(out):
+            result=window.receive(duel.CHATGPT,duel.DEEPSEEK,30,"",None,3)
+        self.assertEqual(result,("最终内容",None,"最终内容"))
+        self.assertEqual(window.threads,{"chatgpt":"a"*64})
+        self.assertTrue(json.loads(window.writer.getvalue())["reportStage"])
+        self.assertIn("后台",out.getvalue())
+        self.assertIn("定位到底部",out.getvalue())
+        self.assertIn("官网正在生成",out.getvalue())
+        self.assertNotIn("私密",out.getvalue())
+        self.assertNotIn("最终内容",out.getvalue())
+
+    def test_pinned_relay_losing_click_receipt_needs_a_new_reply_before_resume(self):
+        record = runs.start("主题","deepseek",5,False,mode="browser")
+        record["threads"] = {"deepseek":"a"*64, "chatgpt":"b"*64}
+        runs.add_message(record,"user","主题",0)
+        runs.add_message(record,"deepseek","第一条",1)
+        runs.add_message(record,"chatgpt","第二条",2)
+        window = pc_browser.BrowserSession()
+        window.writer=io.StringIO()
+        window.reader=io.StringIO('{"progress":{"stage":"submitting"}}'+"\n")
+        prompt = "本轮原始提示只留摘要"
+        with self.assertRaises(pc_browser.BrowserError):
+            duel._forward_reply(window,record,duel.DEEPSEEK,prompt,[])
+        # Even an abrupt exit must leave the marker in the last disk snapshot.
+        saved=runs.get(record["id"])
+        self.assertEqual(saved.get("pending_prompt"),hashlib.sha256(prompt.encode()).hexdigest())
+        self.assertTrue(json.loads(window.writer.getvalue())["reportSubmit"])
+        self.assertNotIn(prompt,json.dumps(saved,ensure_ascii=False))
+        runs.finish(saved,"failed")
+        with self.assertRaisesRegex(ValueError,"不会自动重发"):
+            runs.reopen(saved,"",record["threads"],5,False)
+        self.assertEqual(runs.sync_verified(saved,"完整的第三条",record["threads"]),3)
+        self.assertNotIn("pending_prompt",runs.get(record["id"]))
+
     def test_only_explicit_upload_block_for_this_send_is_definitely_unsent(self):
         window = pc_browser.BrowserSession()
         for op,files,flag,known in [("send",True,True,True),("send",True,"true",False),
@@ -432,6 +517,36 @@ class BrowserServerTests(BrowserCase):
         runs._write(rec, strict=True)
         return rec, {"id": rec["id"], "ended": rec["ended"], "messages": 3}
 
+    def test_archive_reuses_pinned_ids_and_only_updates_visuals(self):
+        record = runs.start("题目","chatgpt",1,False,mode="browser")
+        record["threads"] = {"chatgpt":hashlib.sha256(LINKS["chatgpt"].encode()).hexdigest()}
+        runs.add_message(record,"user","题目",0)
+        runs.add_message(record,"chatgpt","核对🌊",1,end_reason="max_rounds")
+        runs.finish(record,"done")
+        window = Mock()
+        window.request.return_value = {
+            "supported":True, "threadIds":{"chatgpt":"abc-123","gemini":"unrelated","deepseek":"other"},
+            "displays":{"chatgpt":[{"index":0,"layout":[["strong",0,4],["script",0,2]],"text":"不应写入"}]}}
+        def request():
+            r = self.call("/api/state")["runs"][0]
+            return {"id":r["id"],"revision":r["revision"]}
+        with patch.object(server,"_browser_window",window):
+            original = request()
+            self.call("/api/runs/refresh",{**original,"threadIds":{}},expected=400)
+            self.call("/api/runs/open",{**original,"site":"chatgpt"},expected=400)
+            window.request.assert_not_called()
+            result = self.call("/api/runs/refresh",original)
+            self.assertEqual((result["matched"],result["updated"],result["linked"]),(1,1,1))
+            self.assertEqual(window.request.call_args.args, ("archive",))
+            saved = runs.get(record["id"])
+            self.assertEqual(saved.pop("thread_ids"), {"chatgpt":"abc-123"})
+            self.assertEqual(saved["messages"][1].pop("layout"), [["strong",0,4]])
+            self.assertEqual(saved, record)
+            self.call("/api/runs/open",{**original,"site":"chatgpt"},expected=400)
+            self.call("/api/runs/open",{**request(),"site":"chatgpt"})
+            window.request.assert_called_with("viewThread",site="chatgpt",id="abc-123")
+            window.submit.assert_not_called()
+
     def test_sync_api_uses_local_record_without_starting_or_sending(self):
         rec, body = self.legacy_selection()
         config.save({"browser_headless":False,"use_memory":True,"gemini_review":True})
@@ -484,7 +599,7 @@ class BrowserServerTests(BrowserCase):
             window.sync.return_value = {"extra":"答复","threads":{"deepseek":"a"*64}}
             self.call("/api/runs/sync",selected,expected=400)
             self.assertEqual(runs.get(record["id"]),record)
-            window.sync.return_value = {"extra":"答复","threads":{"deepseek":key}}
+            window.sync.return_value = {"extra":"答复","threads":{"deepseek":key},"threadIds":{"deepseek":"test_2"}}
             self.assertEqual(self.call("/api/runs/sync",selected),{"ok":True,"recovered":1})
             plan = window.sync.call_args.args[0]
             self.assertEqual(plan["threads"],{"deepseek":key})
@@ -492,6 +607,7 @@ class BrowserServerTests(BrowserCase):
             self.assertTrue(plan["firstOnly"])
             saved = runs.get(record["id"])
             self.assertTrue(saved["peer_pending"])
+            self.assertEqual(runs.resume_plan(saved)["threadIds"],{"deepseek":"test_2"})
             self.assertNotIn(link,str((plan,saved)))
             self.assertNotIn("redacted",str((plan,saved)))
             self.call("/api/runs/sync",{**selected,"messages":2},expected=400)
@@ -637,7 +753,7 @@ class BrowserServerTests(BrowserCase):
                 runs.finish(record,status)
                 proc = Mock(stdout=io.StringIO(),returncode=0 if status == "done" else 1)
                 window = session.return_value.__enter__.return_value
-                window.gemini.return_value = {"text":"最妙的地方，是路灯居然也要打卡上班。"}
+                window.gemini.return_value = {"text":"最妙的地方，是路灯居然也要打卡上班。","threadId":"review_2"}
                 if fail:
                     window.gemini.side_effect = pc_browser.BrowserError("测试错误")
                 with patch.dict(server._job,proc=proc, mode="browser",record_id=record["id"],
@@ -648,6 +764,7 @@ class BrowserServerTests(BrowserCase):
                 saved = runs.load_all()[0]
                 self.assertEqual(saved["status"],status)
                 self.assertEqual(saved["messages"],record["messages"])
+                self.assertEqual(saved.get("thread_ids"), {"gemini":"review_2"} if status=="done" and not fail else None)
                 if status == "done":
                     self.assertEqual(saved["review"]["status"],"failed" if fail else "done")
                 else:

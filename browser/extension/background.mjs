@@ -1,6 +1,7 @@
 import {bindComposer} from './composer.mjs';
 import {bindGemini} from './gemini.mjs';
 import {installUploads} from './uploads.mjs';
+import {installRenderer} from './render.mjs';
 
 // The local process can request fixed operations, never arbitrary script or a URL outside these sites.
 const sites = {
@@ -10,7 +11,7 @@ const sites = {
 };
 const targets = Object.values(sites).map(([origin])=>origin+'/*');
 const allowed = new Set(['probe','history','matchOpening','fill','fillFiles','verifyPngDraft','resumePngDraft',
-  'canSend','submit','clearHome','read']);
+  'canSend','submit','clearHome','read','layout']);
 let session;
 
 function address(tab) {
@@ -24,7 +25,7 @@ function address(tab) {
 function target(site, path) {
   if (!Object.hasOwn(sites,site) || typeof path !== 'string') throw Error();
   const [home, prefix] = sites[site];
-  if (site === 'gemini' ? path !== '/app' : path !== '/' &&
+  if (site === 'gemini' ? !/^\/(?:u\/\d+\/)?app(?:\/[A-Za-z0-9_-]{1,128})?$/.test(path) : path !== '/' &&
       !(path.startsWith(prefix) && /^[a-zA-Z0-9_-]{1,128}$/.test(path.slice(prefix.length)))) throw Error();
   return home+path;
 }
@@ -40,6 +41,8 @@ async function operate(channel, request) {
     const url = target(site,path);
     const active=request.active===true;
     const tab = await chrome.tabs.create({windowId,url,active});
+    if (request.archive===true && !active && !tab.active && path!=='/' && !path.endsWith('/app'))
+      channel.temporary.set(tab.id,{url,access:tab.lastAccessed});
     if (active) await chrome.windows.update(windowId,{focused:true}).catch(()=>{});
     return {id:tab.id,url};
   }
@@ -62,12 +65,32 @@ async function operate(channel, request) {
     if (!reply || reply.frameId !== 0 || (doc && reply.documentId !== doc)) throw Error();
     return reply;
   };
+  if (op==='release') {
+    // Only tabs created in the background by this lookup. Keep every
+    // pre-existing tab and any tab the user has visited or changed.
+    const saved=channel.temporary.get(id);
+    channel.temporary.delete(id);
+    if (!saved || !doc || saved.url!==current.url || tab.active || tab.pinned) return {};
+    const idle=await inject(()=>![...document.querySelectorAll('textarea,[contenteditable=true],input[type=file]')]
+      .some(el=>el.files?.length || (el.value || el.textContent || '').trim() || el.querySelector('img,video,audio')));
+    const latest=await chrome.tabs.get(id);
+    if (idle.result && !latest.active && !latest.pinned && !latest.pendingUrl && latest.windowId===windowId &&
+        latest.lastAccessed===saved.access && latest.url===saved.url) await chrome.tabs.remove(id);
+    return {};
+  }
+  if (op==='archive' && doc && target(site,path)===current.url.replace(/\/$/,'') && path!=='/') {
+    if (!command.move) await inject(installRenderer);
+    const result=await inject(site==='gemini' ? bindGemini : bindComposer,[{site,home,prefix,path,archive:command}]);
+    return result.result;
+  }
   if (op === 'focus') {
     // Login may not have a document yet. A turn always keeps its original
     // document ID, even after a same-URL reload of the tab.
     if (doc) await inject(()=>true);
     if (!tab.active) await chrome.tabs.update(id,{active:true});
-    if (!tab.active || !doc) await chrome.windows.update(windowId,{focused:true}).catch(()=>{});
+    // Selecting an automated turn must not bring the provider window over
+    // the local console. Only a user-initiated login may focus the window.
+    if (request.foreground === true) await chrome.windows.update(windowId,{focused:true}).catch(()=>{});
     const selected = await chrome.tabs.get(id);
     if (!selected.active || selected.windowId !== windowId || selected.incognito ||
         !address(selected)?.url.startsWith(home+'/')) throw Error();
@@ -80,13 +103,19 @@ async function operate(channel, request) {
         || !!document.querySelector('#challenge-running,#challenge-stage,#challenge-form'),
       path:location.pathname,
     }));
-    return {...result,doc:documentId,url:home+result.path};
+    return {...result,doc:documentId,url:home+result.path,version:chrome.runtime.getManifest().version};
   }
   if (op === 'follow' && site !== 'gemini') {
     const url=target(site,path);
     if (path==='/' || ![home+'/',home+'/a/chat',home+'/a/chat/'].includes(current.url)) throw Error();
     await chrome.tabs.update(id,{url});
     return {};
+  }
+  if (op==='sidebar' && site==='gemini' && typeof request.topic==='string' && request.topic.length>=4) {
+    return (await inject((origin,topic)=>[...document.querySelectorAll('a[href]')].filter(a=>
+      a.origin===origin && /^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{1,128}$/.test(a.pathname) &&
+      !a.closest('main,user-query,model-response') && a.innerText.includes(topic))
+      .map(a=>a.origin+a.pathname),[home,request.topic])).result;
   }
   if (op === 'sidebar' && site !== 'gemini') {
     return (await inject((origin,start)=>[...document.querySelectorAll('a[href]')].filter(a=>
@@ -100,15 +129,18 @@ async function operate(channel, request) {
         !(path==='/' && (current.url===home+'/' || site==='deepseek' && /^\/a\/chat\/?$/.test(current.url.slice(home.length)))) &&
         !(site==='gemini' && /^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(current.url.slice(home.length)))) throw Error();
     await inject(installUploads);
+    await inject(installRenderer);
     const result = await inject(site==='gemini' ? bindGemini : bindComposer,[{site,home,prefix,path,binding}]);
     if (!result.result) throw Error();
     return {};
   }
   if (op === 'evaluate' && allowed.has(command?.op)) {
-    return (await inject((binding,command)=>{
+    return (await inject(async (binding,command)=>{
       const state = globalThis.__bffd;
       if (!state || state.binding !== binding) return {value:{status:'closed'}};
-      return {value:state.perform(command),path:location.pathname};
+      const value = await state.perform(command);
+      if (state !== globalThis.__bffd) return {value:{status:'closed'}};
+      return {value,path:location.pathname};
     },[binding,command])).result;
   }
   if (op === 'dispose') {
@@ -169,7 +201,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       !/^[a-f0-9]{64}$/.test(message?.token)) return;
   if (session) {reply('busy');return;}
   const controller=new AbortController();
-  session={base:new URL(sender.url).origin,token:message.token,windowId:sender.tab.windowId,
+  session={base:new URL(sender.url).origin,token:message.token,windowId:sender.tab.windowId,temporary:new Map(),
     tab:sender.tab.id,controller,signal:controller.signal};
   exchange(session,reply);
   return true;

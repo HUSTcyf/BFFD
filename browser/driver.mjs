@@ -42,6 +42,7 @@ const messages = {
   pendingThread: '等待 ChatGPT 建立正式会话超时，请在官网核对已提交的消息',
   waiting: '无法确认唯一可用的发送按钮，请检查编辑框',
   unpaired: '原会话有未配对的消息，请确认最后一条提问已有完整回复',
+  historyWindow: '原会话只显示了部分历史，请向上滚动，待前文和末轮同时显示后再核对',
   roleMismatch: '原会话的提问和回复顺序不符，请检查是否选对了会话',
   noPrompt: '无法读取原会话中的提问，请检查官网消息是否已加载',
   noAnswer: '无法单独识别原会话的回复正文，请检查回答是否已完整显示',
@@ -61,8 +62,10 @@ const loginOrigins = {
 // Keep the last observed stage, never a partial answer or a raw page error.
 const replyWait = {
   busy: '页面仍显示正在生成',
+  previous: '页面仍停在上一条回答，未看到本轮提问，请滚到对话底部',
   prompt: '未识别到本次提问的完整回显',
   alignment: '本次提问回显或回复顺序仍未匹配',
+  window: '当前显示的消息无法唯一匹配本轮提问，请向上滚动加载前一轮',
   response: '未识别到本次回复',
   actions: '未识别到回复完成操作栏',
   body: '未识别到回复正文',
@@ -71,9 +74,18 @@ const replyWait = {
 
 const draftNames = {text: '文字', file: '附件', both: '文字和附件'};
 
-function report(status, kind) {
+// ChatGPT can expose the copy action and the score heading before it mounts
+// the rows. Only this incomplete shape gets extra time, within the read budget.
+function pendingScore(text, layout) {
+  return !!layout?.some(([tag,a,b]) => tag==='h2' && /\d\s*%$/.test(text.slice(a,b).trim())) &&
+    layout.some(([tag,a,b]) => tag==='h1' && /\d\s*\/\s*\d/.test(text.slice(a,b))) &&
+    !layout.some(([tag]) => tag==='bar');
+}
+
+function report(status, kind, hidden = false) {
   if (status === 'timeout' && Object.hasOwn(replyWait, kind))
-    return {status, message: '已到等待时限，' + replyWait[kind] + '，请在原标签核对'};
+    return {status, message: '已到等待时限，' + replyWait[kind] +
+      (hidden ? '。最后检查时网页在后台' : '') + '，请在原标签核对'};
   if (status === 'draft' && Object.hasOwn(draftNames, kind))
     return {status, message: '输入框有未发送的' + draftNames[kind]};
   return {status, message: messages[status] || messages.changed};
@@ -175,14 +187,21 @@ export class ChatTab {
     }
   }
 
-  async attachExisting({blank = false, draft} = {}) {
+  async attachExisting({blank = false, draft, minRows = 0, latest = false} = {}) {
     const {home,prefix} = this.provider;
     const url = new URL(this.page.url());
     if (url.origin !== home || url.username || url.password) this.fail('changed');
     const path = blank ? '/' : target(this.site, home + url.pathname.replace(/\/$/,''));
     if (!this.page.document) await this.page.evaluate(installUploads);
     this.adapter = await this.page.evaluateHandle(bindComposer, {site:this.site, home,prefix,path});
-    let probe = await this.evaluate({op:'probe',history:!blank});
+    const check = {op:'probe',history:!blank,minRows,latest};
+    let probe = await this.evaluate(check);
+    const revealEnd = Date.now() + 2000;
+    while (probe.status === 'loadingHistory') {
+      if (Date.now() >= revealEnd) this.fail('historyWindow');
+      await wait(200);
+      probe = await this.evaluate(check);
+    }
     if (!blank && draft && probe.status==='draft' && probe.kind==='both') {
       const result=await this.evaluate({op:'verifyPngDraft',history:true,text:draft.text,
         count:draft.count,attachments:[draft.file],until:Date.now()+12000});
@@ -200,6 +219,7 @@ export class ChatTab {
       this.stagedDraft=draft;
     }
     if (probe.status !== 'ready') this.fail(probe.status, probe.kind);
+    if (latest && !probe.latest) throw new WebError('请在扩展管理页重新加载 BFFD 1.1.9 或更新版本，再核对原会话。未发送。');
     this.count = probe.count;
     if (blank) {
       if (this.count !== 0) this.fail('occupied');
@@ -327,8 +347,8 @@ export class ChatTab {
     }
   }
 
-  fail(status, kind) {
-    const error = new WebError(this.provider.title + ' · ' + report(status, kind).message + '。不会自动重发。');
+  fail(status, kind, hidden = false) {
+    const error = new WebError(this.provider.title + ' · ' + report(status, kind, hidden).message + '。不会自动重发。');
     if (this.phase==='editing' && Object.hasOwn(messages,status) && status.startsWith('upload'))
       error.uploadBlocked=true;
     this.phase = 'failed';
@@ -367,7 +387,8 @@ export class ChatTab {
   }
 
   async activateTurn() {
-    // Once before filling and once on entry to read. Polling never steals focus.
+    // Select the provider tab before filling and reading. The extension
+    // leaves the window in the background, even if the tab changes.
     try {
       await this.page.bringToFront();
     } catch {
@@ -375,7 +396,7 @@ export class ChatTab {
     }
   }
 
-  async send(text, attachments = []) {
+  async send(text, attachments = [], onSubmitting) {
     if (this.phase !== 'ready' || !text?.trim()) this.fail('changed');
     checkFiles(attachments);
     await this.activateTurn();
@@ -418,6 +439,7 @@ export class ChatTab {
       // Only one click, even if the page reloads or never echoes this request.
       if (this.page.isClosed() || this.phase !== 'editing') this.fail('closed');
       this.phase = 'submitting';
+      onSubmitting?.();
       const submitted = await this.evaluate({op: 'submit', until: Date.now() + 1500});
       if (submitted.status !== 'sent') this.fail(submitted.status, submitted.kind);
       this.phase = 'submitted';
@@ -426,48 +448,86 @@ export class ChatTab {
     this.fail(timeout);
   }
 
-  async readSample() {
-    const sample = await this.evaluate({op:'read'});
+  async readSample(watchMs = 0) {
+    const sample = await this.evaluate({op:'read',watchMs});
     if (sample.status !== 'changed' || this.site !== 'deepseek') return sample;
     // In 1.1.6 a nonempty placeholder before the assistant Markdown mounts
     // looks like a second user message. A partial prompt echo also reports
     // "changed". Recheck the same bound document and pinned path. Only the
     // forUpload probe leaves the pre-send message cursor untouched.
     const probe = await this.evaluate({op:'probe', forUpload:true});
-    if (probe.status === 'busy') return probe;
+    if (probe.status === 'busy') return {...probe,hidden:sample.hidden};
     if (probe.status === 'ready') {
       if (!probe.uploads || !Number.isInteger(probe.count) || probe.count < this.count) return sample;
       if (probe.count > this.count + 2) return {status:'extraMessages'};
     } else if (probe.status !== 'missing') return probe;
     // An editor may be disabled while streaming. No probe can supply an
     // answer. Only a subsequent read with the exact echo and toolbar can.
-    return {status:'waiting', reason:'alignment'};
+    return {status:'waiting', reason:'alignment',hidden:sample.hidden};
   }
 
-  async read(seconds, onAppChoice = () => {}) {
+  async read(seconds, onAppChoice = () => {}, onStage = () => {}) {
     if (this.phase !== 'submitted' || !Number.isFinite(seconds) || seconds <= 0) this.fail('changed');
     await this.activateTurn();
     const deadline = Date.now() + seconds * 1000;
     let candidate = null;
     let waitingForChoice = false;
     let pendingThread = false;
-    let lastStage;
+    let lastStage, lastHidden, lastFollowed;
     // A short final check is allowed for a complete message first seen within the budget.
     while (Date.now() <= deadline || (candidate && Date.now() < deadline + 1500)) {
-      const {status, text, count, links, reason} = await this.readSample();
-      lastStage = status === 'waiting' ? reason : status;
+      const {status, text, count, links, layout, reason, observed, hidden, followed} = await this.readSample(280);
+      const stage = status === 'waiting' ? reason : status;
+      if (Object.hasOwn(replyWait,stage) &&
+          (stage!==lastStage || lastHidden!==(hidden===true) || lastFollowed!==(followed===true))) {
+        onStage({stage,hidden:hidden===true,followed:followed===true});
+      }
+      lastHidden = hidden === true;
+      lastStage = stage;
+      lastFollowed = followed === true;
       pendingThread = status === 'pendingThread';
       if (waitingForChoice !== (status === 'appChoice')) {
         waitingForChoice = !waitingForChoice;
         onAppChoice(waitingForChoice);
       }
       if (status === 'answer') {
+        const now = Date.now();
+        const shape = JSON.stringify(layout);
         if (text !== candidate?.text || count !== candidate.count) {
-          if (Date.now() > deadline) break;
-          candidate = {text, count, since: Date.now()};
-        } else if (Date.now() - candidate.since >= 750) {
+          if (now > deadline) break;
+          candidate = {text, count, since:now, shape, changed:now};
+        } else if (candidate.shape !== shape) {
+          candidate.shape = shape;
+          candidate.changed = now;
+        }
+        const loading = this.site==='chatgpt' && pendingScore(text,layout);
+        const stable = !loading && now - candidate.changed >= 750;
+        // A missing or animated widget must never prevent text fallback.
+        if (now - candidate.since >= 750 &&
+            (stable || now >= Math.min(deadline, candidate.since + (loading ? 6000 : 2000)))) {
+          let frames;
+          if (layout?.some(([kind,,,url])=>kind==='card' || kind==='table' || kind==='cite' && !url)) {
+            const snapshot=await this.evaluate({op:'layout'});
+            // A hover-only source can take several seconds to resolve. Keep
+            // the original deadline and cursor if the answer changed meanwhile.
+            const latest=await this.readSample();
+            if (!['answer','waiting','busy'].includes(latest.status)) this.fail(latest.status,latest.kind);
+            if (latest.status!=='answer' || latest.text!==text || latest.count!==count) {
+              candidate=null;
+              continue;
+            }
+            if (snapshot.status==='snapshot' && snapshot.text===text) {
+              if (snapshot.frames?.length) frames=snapshot.frames;
+              for (const cite of snapshot.cites || []) {
+                const slot=layout.find(h=>h[0]==='cite' && h[1]===cite[1] && h[2]===cite[2]);
+                if (slot && cite[3]) slot.splice(3,2,cite[3],cite[4]);
+              }
+            }
+          }
           this.count = count;
           this.links = links;
+          this.layout = layout;
+          this.frames = frames;
           this.phase = 'ready';
           return text;
         }
@@ -476,8 +536,10 @@ export class ChatTab {
       } else {
         this.fail(status);
       }
-      await wait(280);
+      // Keep polling outside Chrome when the page is hidden. Visible chat
+      // documents can instead wake on a DOM change during the next sample.
+      if (!observed) await wait(280);
     }
-    this.fail(waitingForChoice ? 'appChoice' : pendingThread ? 'pendingThread' : 'timeout', lastStage);
+    this.fail(waitingForChoice ? 'appChoice' : pendingThread ? 'pendingThread' : 'timeout', lastStage, lastHidden);
   }
 }

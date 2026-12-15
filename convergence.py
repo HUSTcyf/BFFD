@@ -23,6 +23,11 @@ def contains_notes(text: str) -> bool:
     return possible_footer and bool(_FACT.search(text))
 
 
+def contains_footer(text: str) -> bool:
+    """公开正文不应再带内部标记或未分离的记忆。"""
+    return "〔建议结束-" in text or "〔轮末记忆-" in text or contains_notes(text)
+
+
 def _inside_fence(text: str) -> bool:
     """未闭合的 Markdown 代码块里的末行也是示例，不能算表态。"""
     fence = ""

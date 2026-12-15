@@ -6,9 +6,15 @@
     "node": ">=20"
   },
   "devDependencies": {
+    "@mdit/plugin-katex": "1.2.1",
+    "esbuild": "0.28.2",
+    "katex": "0.19.1",
+    "markdown-it": "15.0.3",
+    "markdown-it-cjk-friendly": "3.0.0",
     "playwright-core": "1.66.0"
   },
   "scripts": {
+    "build:markdown": "node build-markdown.mjs",
     "test": "node --test test/chat.test.mjs test/connection.test.mjs test/resume.test.mjs test/ui.test.mjs test/extension.test.mjs test/channel.test.mjs test/stickers.test.mjs test/uploads.test.mjs"
   },
   "dependencies": {

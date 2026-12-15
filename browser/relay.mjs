@@ -35,7 +35,7 @@ class Tab {
   }
   async bringToFront(){
     if (this.justActivated) {this.justActivated=false;return;}
-    await this.call('focus',{doc:this.doc});
+    await this.call('focus',{doc:this.doc,foreground:this.context.login === true});
   }
   async evaluateHandle(_fn,{path}) {
     if (!this.doc) {

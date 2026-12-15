@@ -2,10 +2,112 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertSent, open } from './fixtures.mjs';
 import { bindComposer } from '../extension/composer.mjs';
+import { installRenderer } from '../extension/render.mjs';
+import { renderToString } from 'katex';
 import { providers } from '../driver.mjs';
 import { threadKey } from '../resume.mjs';
 
+test('DeepSeek 引用只取当前正文的来源，历史数字、负数和代码不猜链接',async t=>{
+  const tab=await open(t,'deepseek',true);
+  const {home,prefix}=providers.deepseek;
+  const body='🌊2026 年，-4。-4-6-11代码3';
+  await tab.page.locator('main .ds-markdown:not(details *)').evaluate(el=>{
+    el.innerHTML='🌊2026 年，-4。<a title="官方说明" href="https://example.org/ref?x=2&amp;y=1"><span class="ds-markdown-cite">-4</span></a>'+
+      '<span class="ds-markdown-cite"><a href="https://example.net/">-6</a></span>'+
+      '<a class="ds-markdown-cite" href="javascript:void(0)">-11</a>代码<code><span class="ds-markdown-cite">3</span></code>';
+    el.closest('.ds-message').querySelector('details').innerHTML='<a class="ds-markdown-cite" href="https://wrong.test">2</a>';
+  });
+  const read=texts=>tab.page.evaluate(bindComposer,{site:'deepseek',home,prefix,path:prefix+'old',archive:{texts}});
+  assert.deepEqual((await read(['不相干的旧记录'])).items,[]);
+  const [{layout}]=(await read([body])).items;
+  assert.deepEqual(layout.filter(h=>h[0]==='cite').map(([,a,b,...pair])=>[body.slice(a,b),...pair]),[
+    ['-4','https://example.org/ref?x=2&y=1','官方说明'],['-6','https://example.net/',''],['-11','','']]);
+  await assertSent(tab.page);
+});
+
+test('DeepSeek 采集悬浮来源期间正文变化，重新确认最后的回答且不重发',async t=>{
+  const tab=await open(t,'deepseek');
+  await tab.page.evaluate(installRenderer);
+  await tab.send('等待停止，引用还在加载');
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    const el=document.querySelector('main .ds-markdown:not(details *)');
+    el.innerHTML='之前的说法<span class="ds-markdown-cite">5</span>。';
+    el.querySelector('span').onmouseover=()=>{ el.textContent='修订完成的正文。'; };
+  });
+  assert.equal(await tab.read(6),'修订完成的正文。');
+  assert.equal(tab.layout?.length || 0,0);
+  await assertSent(tab.page,'等待停止，引用还在加载');
+});
+
+test('DeepSeek 来源悬浮层只在读完后解析，转发的字符串不带新网址',async t=>{
+  const tab=await open(t,'deepseek');
+  await tab.page.evaluate(installRenderer);
+  await tab.send('等待停止，验证引用');
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    const el=document.querySelector('main .ds-markdown:not(details *)');
+    el.innerHTML='参考<span class="ds-markdown-cite">5</span>。';
+    const marker=el.querySelector('span');
+    const tip=document.createElement('div');
+    tip.setAttribute('role','tooltip');
+    tip.innerHTML='<a href="https://example.org/path">来源标题</a>';
+    marker.onmouseover=()=>document.body.append(tip);
+    marker.onmouseout=()=>tip.remove();
+    marker.onclick=()=>window.submitted.push('不应点击');
+  });
+  assert.equal(await tab.read(6),'参考5。');
+  assert.deepEqual(tab.layout,[['cite',2,3,'https://example.org/path','来源标题']]);
+  assert.equal(await tab.page.locator('[role=tooltip]').count(),0);
+  await assertSent(tab.page,'等待停止，验证引用');
+});
+
+test('官网 KaTeX 只读回一份，旧记录的公式和无背景成绩卡可按原位置补抓',async t=>{
+  const {home,prefix}=providers.chatgpt;
+  const tab=await open(t,'chatgpt',true);
+  const tex=String.raw`Y=X\oplus U`, sum=String.raw`\sum_{i=1}^n i`;
+  await tab.page.evaluate(installRenderer);
+  const track='<div style="width:200px;height:9px"><div style="width:60%;height:9px;background:#abcd00"></div></div>';
+  await tab.page.locator('main .markdown:not(details *)').evaluate((el,html)=>el.innerHTML=html,
+    '🌊甲'+renderToString(tex)+'。'+renderToString(sum,{displayMode:true})+
+    '<table><tbody><tr><td>表格</td></tr></tbody></table>'+
+    '<section style="display:contents"><div><p>测试甲</p><p>3</p>'+track+'</div>'+
+    '<div><p>测试乙</p><p>4</p>'+track+'</div><div><p>合计</p><p>累计</p></div></section><p>后文</p>');
+  const {turns}=await tab.evaluate({op:'history'});
+  const [{answer,legacyAnswer}]=turns;
+  assert.ok(answer.startsWith(`🌊甲\\(${tex}\\)。\\[${sum}\\]`),answer);
+  assert.ok(legacyAnswer.startsWith('🌊甲Y=X⊕U'+tex),legacyAnswer);
+  for (const value of [answer,legacyAnswer]) {
+    const sample=await tab.page.evaluate(bindComposer,{site:'chatgpt',home,prefix,path:prefix+'old',archive:{texts:[value]}});
+    assert.equal(sample.status,'archive');
+    const [{layout,frames}]=sample.items;
+    const math=layout.filter(h=>h[0].startsWith('math'));
+    assert.deepEqual(math.map(([kind,a,b,x,y])=>[kind,value.slice(x,y)]),[['math',tex],['math-block',sum]]);
+    assert.deepEqual(frames.map(f=>f.tree[0]),['table','section']);
+    assert.match(value.slice(frames[1].start,frames[1].end).trim(),/^测试甲[\s\S]*累计$/);
+  }
+  await assertSent(tab.page);
+});
+
 for (const site of Object.keys(providers)) {
+  test(site+' · 公式从网页到对方输入框只转发一份 LaTeX，代码仍按原文',async t=>{
+    const tab=await open(t,site);
+    await tab.page.evaluate(installRenderer);
+    await tab.send('等待停止，验证公式转发');
+    const equation=String.raw`\frac{a_i}{b}+x^2`;
+    await tab.page.evaluate(html=>{
+      document.querySelector('[data-testid="stop-button"]').hidden=true;
+      document.querySelector('main .markdown:not(details *),main .ds-markdown:not(details *)').innerHTML=html;
+    },'推导🌊'+renderToString(equation)+'。<code>\\(x_1\\)</code>');
+    const text=await tab.read(6);
+    const expected=`推导🌊\\(${equation}\\)。\\(x_1\\)`;
+    assert.equal(text,expected);
+    assert.equal(tab.layout.filter(([kind])=>kind==='math').length,1);
+    const peer=await open(t,site==='chatgpt' ? 'deepseek' : 'chatgpt');
+    await peer.send(text);
+    await assertSent(peer.page,expected);
+  });
+
   test(site + ' · 长文、多行、受控输入、连续提问与稳定回复', async t => {
     const tab = await open(t, site);
     const text = '长文\n\n' + '测试🌊 & <文本> \n'.repeat(1400) + '最后一行';
@@ -310,10 +412,326 @@ async function pendingDeepSeek(t, existing=true) {
   return {tab,text};
 }
 
+test('ChatGPT 第五轮只保留第三和第五轮，两次均为四条时仍取本轮并继续',async t=>{
+  const tab=await open(t,'chatgpt',true);
+  const sent=['第二轮已确认','第四轮已确认','第六轮已确认'];
+  await tab.send(sent[0]);
+  assert.equal(await tab.read(4),'第1条完整回复，来自ChatGPT');
+  assert.equal(tab.count,4);
+  await tab.send(sent[1]);
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    while (main.childElementCount>4) main.firstElementChild.remove();
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+  });
+  assert.equal(await tab.read(3),'第2条完整回复，来自ChatGPT');
+  assert.equal((await tab.evaluate({op:'probe',forUpload:true})).count,6);
+  await tab.send(sent[2]);
+  assert.equal(await tab.read(3),'第3条完整回复，来自ChatGPT');
+  await assertSent(tab.page,...sent);
+});
+
+// A virtualized conversation can keep the previous pair mounted until its
+// own scroller moves. The editor can be in the same scrolling container.
+for (const site of ['chatgpt','deepseek']) {
+  test(site+' · 后台停在旧回答时自动定位底部，只复制最新完整回答',async t=>{
+    const tab=await open(t,site,true);
+    const text='等待停止 仅发一次';
+    await tab.send(text);
+    await tab.page.evaluate(()=>{
+      const main=document.querySelector('main');
+      const area=document.createElement('div');
+      area.style.cssText='height:160px;overflow-y:auto;overflow-anchor:none';
+      main.before(area);
+      area.append(main,document.querySelector('form'));
+      main.style.minHeight='900px';
+      const latest=Array.from(main.children).slice(-2);
+      latest.forEach(el=>el.remove());
+      document.querySelector('[data-testid="stop-button"]').hidden=true;
+      Object.defineProperty(document,'hidden',{value:true});
+      window.shown=window.copied=0;
+      document.addEventListener('click',()=>window.copied++);
+      area.addEventListener('scroll',()=>{
+        if (area.scrollTop+area.clientHeight<area.scrollHeight-2 || window.shown) return;
+        window.shown++;
+        main.replaceChildren(...latest);
+        const answer=main.querySelector('.ds-message > .ds-markdown,[data-message-author-role] > .markdown');
+        const copy=main.querySelector('button');
+        copy.disabled=true;
+        setTimeout(()=>{answer.textContent='这是最新的全文';copy.disabled=false;},370);
+      });
+    });
+    const events=[];
+    assert.equal(await tab.read(4,undefined,e=>events.push(e)),'这是最新的全文');
+    assert.deepEqual(await tab.page.evaluate(()=>[window.shown,window.copied]),[1,0]);
+    assert.ok(events.some(e=>e.stage==='previous' && e.hidden));
+    assert.doesNotMatch(JSON.stringify(events),/仅发一次|最新的全文/);
+    assert.equal(tab.count,4);
+    await assertSent(tab.page,text);
+  });
+
+  test(site+' · 旧历史重新挂载且条数大增，按本地轮次读取末条',async t=>{
+    const tab=await open(t,site,true);
+    await tab.send('本轮问题');
+    await tab.page.evaluate(()=>{
+      const main=document.querySelector('main');
+      for(let i=0;i<8;i++) {
+        const clone=main.firstElementChild.cloneNode(true);
+        clone.firstElementChild.textContent='与本轮无关的旧历史';
+        main.prepend(clone);
+      }
+    });
+    assert.match(await tab.read(4),/^第1条完整回复/);
+    assert.equal(tab.count,4);
+    await tab.send('下一轮');
+    assert.match(await tab.read(4),/^第2条完整回复/);
+    assert.equal(tab.count,6);
+    await assertSent(tab.page,'本轮问题','下一轮');
+  });
+}
+
+test('ChatGPT 长回复操作栏只在末尾出现，自动跟到末尾后读取整条正文',async t=>{
+  const tab=await open(t,'chatgpt');
+  await tab.send('等待停止');
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    main.style.cssText='height:150px;overflow-y:auto';
+    const row=main.lastElementChild;
+    row.querySelector('[data-message-author-role] > .markdown').textContent='长回答全文'.repeat(600);
+    const copy=row.querySelector('button');
+    copy.remove();
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    main.addEventListener('scroll',()=>{
+      if (main.scrollTop+main.clientHeight>=main.scrollHeight-2) row.append(copy);
+    });
+  });
+  assert.equal(await tab.read(3),'长回答全文'.repeat(600));
+  await assertSent(tab.page,'等待停止');
+});
+
+test('ChatGPT 页面隐藏时保留超时阶段，不宣称已完成或泄露正文',async t=>{
+  const tab=await open(t,'chatgpt');
+  await tab.send('等待停止：隐藏时的例子');
+  await tab.page.evaluate(()=>{
+    Object.defineProperty(document,'hidden',{value:true});
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelector('main').replaceChildren();
+  });
+  await assert.rejects(tab.read(.4),error=>{
+    assert.match(error.message,/时限.*提问.*后台.*不会自动重发/);
+    assert.doesNotMatch(error.message,/隐藏时的例子/);
+    return true;
+  });
+  await assertSent(tab.page,'等待停止：隐藏时的例子');
+});
+
+test('DeepSeek 首行卸载只剩三条时读回本轮，旧行重新挂载后仍能继续',async t=>{
+  const {tab,text}=await pendingDeepSeek(t);
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    window.oldQuestion=main.firstElementChild;
+    window.oldQuestion.remove();
+    main.querySelector('section:last-child .ds-message').innerHTML='<div class="ds-markdown">第四轮完整正文</div>';
+  });
+  assert.deepEqual(await tab.evaluate({op:'read'}),{status:'answer',text:'第四轮完整正文',count:4});
+  assert.equal(await tab.read(3),'第四轮完整正文');
+  assert.equal((await tab.evaluate({op:'probe',forUpload:true})).count,4);
+  await tab.page.evaluate(()=>document.querySelector('main').prepend(window.oldQuestion.cloneNode(true)));
+  await tab.send('下一轮');
+  assert.equal(await tab.read(4),'第2条完整回复，来自DeepSeek');
+  assert.equal(tab.count,6);
+  await assertSent(tab.page,text,'下一轮');
+});
+
+test('DeepSeek 仅保留本轮一问一答，多轮滚动时不能丢失读回位置',async t=>{
+  const tab=await open(t,'deepseek',true);
+  const sent=[];
+  for (let i=1;i<=3;i++) {
+    sent.push('第'+i+'次提问');
+    await tab.send(sent.at(-1));
+    await tab.page.evaluate(()=>{
+      const main=document.querySelector('main');
+      while (main.childElementCount>2) main.firstElementChild.remove();
+    });
+    assert.equal(await tab.read(3),'第'+i+'条完整回复，来自DeepSeek');
+    assert.equal(tab.count,2+i*2);
+    await assertSent(tab.page,...sent);
+  }
+});
+
+test('DeepSeek 可见消息少于发送前条数时，非空识图占位仍应等待正文',async t=>{
+  const tab=await open(t,'deepseek',true);
+  await tab.send('先确认第二组问答');
+  await tab.read(4);
+  await tab.send('等待停止，第三次提问带图');
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    while (main.childElementCount>2) main.firstElementChild.remove();
+    main.querySelector('section:last-child .ds-message').textContent='识图中';
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+  });
+  assert.equal((await tab.readSample()).status,'waiting');
+  await tab.page.evaluate(()=>{
+    document.querySelector('section:last-child .ds-message').innerHTML='<div class="ds-markdown">看完了</div>';
+  });
+  assert.equal(await tab.read(3),'看完了');
+  await assertSent(tab.page,'先确认第二组问答','等待停止，第三次提问带图');
+});
+
+test('DeepSeek 少了旧行也不能采纳被替换的历史、错误回显或额外发言',async t=>{
+  const {tab,text}=await pendingDeepSeek(t);
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    main.firstElementChild.remove();
+    main.querySelector('section:last-child .ds-message').innerHTML='<div class="ds-markdown">不可转发</div>';
+    window.partial=main.innerHTML;
+  });
+  for (const edit of [
+    ()=>document.querySelector('section:first-child .ds-message > .ds-markdown').textContent='另一段历史',
+    ()=>document.querySelector('.ds-user-message').textContent='其他提问',
+    ()=>document.querySelector('main').append(document.querySelector('section:nth-last-child(2)').cloneNode(true)),
+    ()=>document.querySelector('section:last-child button').remove(),
+  ]) {
+    await tab.page.evaluate(()=>document.querySelector('main').innerHTML=window.partial);
+    await tab.page.evaluate(edit);
+    assert.notEqual((await tab.readSample()).status,'answer');
+  }
+  await assertSent(tab.page,text);
+});
+
+test('DeepSeek 原来就问过同样的话，不能把仅剩的旧问答当成新回复',async t=>{
+  const tab=await open(t,'deepseek',true);
+  await tab.send('先前对话');
+  await tab.page.evaluate(()=>{
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    document.querySelectorAll('section:nth-last-child(-n+2)').forEach(el=>el.remove());
+  });
+  assert.notEqual((await tab.readSample()).status,'answer');
+  await assertSent(tab.page,'先前对话');
+});
+
+test('DeepSeek 生成中先核对本轮，长回答挤掉全部提问后只认同一个回复节点',async t=>{
+  const tab=await open(t,'deepseek',true);
+  await tab.send('等待停止');
+  assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    while (main.childElementCount>1) main.firstElementChild.remove();
+    main.querySelector('.ds-message > .ds-markdown').textContent='长回答最终正文';
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+  });
+  assert.equal(await tab.read(3),'长回答最终正文');
+  await tab.send('再接一轮');
+  assert.equal(await tab.read(4),'第2条完整回复，来自DeepSeek');
+  await assertSent(tab.page,'等待停止','再接一轮');
+});
+
+test('DeepSeek 提问离开后换成相同样式的另一条回答，不能沿用之前的核对结果',async t=>{
+  const tab=await open(t,'deepseek',true);
+  await tab.send('等待停止');
+  assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    main.replaceChildren(main.lastElementChild.cloneNode(true));
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+  });
+  assert.notEqual((await tab.readSample()).status,'answer');
+  await assertSent(tab.page,'等待停止');
+});
+
+test('DeepSeek 重复提问先在完整顺序中确认，滚动后仅接受原节点且必须保留原文',async t=>{
+  const tab=await open(t,'deepseek',true);
+  await tab.send('先前对话');
+  assert.equal((await tab.evaluate({op:'read'})).status,'busy');
+  await tab.page.evaluate(()=>{
+    const main=document.querySelector('main');
+    while (main.childElementCount>2) main.firstElementChild.remove();
+    document.querySelector('[data-testid="stop-button"]').hidden=true;
+    main.querySelector('.ds-message > .ds-markdown').textContent='新的回答';
+  });
+  assert.equal((await tab.evaluate({op:'read'})).text,'新的回答');
+  await tab.page.evaluate(()=>{
+    document.querySelector('.ds-user-message').textContent='变更提问';
+    document.querySelector('section').remove();
+  });
+  assert.notEqual((await tab.readSample()).status,'answer');
+  await assertSent(tab.page,'先前对话');
+});
+
+for (const site of ['deepseek','chatgpt']) {
+  test(site+' · 最小化时由本地驱动定时读，切到后台立即结束当前页面内等待',async t=>{
+    const tab=await open(t,site);
+    await tab.send('等待停止');
+    const result=await tab.adapter.evaluate(async perform=>{
+      let hidden=false;
+      Object.defineProperty(document,'hidden',{configurable:true,get:()=>hidden});
+      const watch=()=>perform({op:'read',watchMs:280});
+      await watch();
+      const previous=watch();
+      hidden=true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      const transition=await Promise.race([previous,new Promise(resolve=>setTimeout(()=>resolve(null),80))]);
+      const sample=watch();
+      return {released:transition?.status==='busy',sync:!sample?.then,
+        hidden:sample.hidden,status:sample.status,observed:!!sample.observed};
+    });
+    assert.deepEqual(result,{released:true,sync:true,hidden:true,status:'busy',observed:false});
+    await tab.page.evaluate(()=>{
+      document.querySelector('[data-testid="stop-button"]').hidden=true;
+      const body=document.querySelector('main').lastElementChild.querySelector(
+        '.ds-message > .ds-markdown,[data-message-author-role] > .markdown');
+      body.textContent='后台完整回答';
+    });
+    assert.equal(await tab.read(3),'后台完整回答');
+    await assertSent(tab.page,'等待停止');
+  });
+
+  test(site+' · 只认本轮末尾的可用操作栏，出现时立即取文，短暂恢复生成时撤销候选',async t=>{
+    const tab=await open(t,site,true);
+    await tab.send('等待停止');
+    const events=await tab.adapter.evaluate(async perform=>{
+      const last=document.querySelector('main').lastElementChild;
+      const stop=document.querySelector('[data-testid="stop-button"]');
+      const copy=last.querySelector('button');
+      const text=last.querySelector('.ds-message > .ds-markdown,[data-message-author-role] > .markdown');
+      const observe=()=>perform({op:'read',watchMs:280});
+      stop.hidden=true;
+      copy.disabled=true;
+      const disabled=await perform({op:'read'});
+      if (disabled.status!=='waiting') return ['disabled',disabled.status];
+      copy.disabled=false;
+      copy.style.display='none';
+      const initial=await observe();
+      if (initial.status!=='waiting') return [initial.status];
+      // The observer must wake before the next periodic check. No worker poll
+      // occurs between either of these pairs of DOM changes.
+      const nextFrame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(
+        ()=>resolve({status:'noEvent'}))));
+      const capture=observe();
+      text.textContent='操作栏刚出现';
+      copy.style.display='';
+      const ready=await Promise.race([capture,nextFrame()]);
+      const again=observe();
+      stop.hidden=false;
+      const reset=await Promise.race([again,nextFrame()]);
+      return [initial.reason,ready.status,ready.text,reset.status];
+    });
+    assert.deepEqual(events,['actions','answer','操作栏刚出现','busy']);
+    await tab.page.evaluate(()=>{
+      const last=document.querySelector('main').lastElementChild;
+      const body=last.querySelector('.ds-message > .ds-markdown,[data-message-author-role] > .markdown');
+      document.querySelector('[data-testid="stop-button"]').hidden=true;
+      setTimeout(()=>body.textContent='最后补上的完整正文',360);
+    });
+    assert.equal(await tab.read(4),'最后补上的完整正文');
+    await assertSent(tab.page,'等待停止');
+  });
+}
+
 test('DeepSeek 同一原页的非空识图占位和暂缺的回显只能等待，恢复完整后只读一次',async t=>{
   for (const existing of [true,false]) {
     const {tab,text}=await pendingDeepSeek(t,existing);
-    assert.equal((await tab.evaluate({op:'read'})).status,'changed'); // 扩展 1.1.6
+    assert.deepEqual(await tab.evaluate({op:'read'}),{status:'waiting',reason:'body'});
     await tab.page.evaluate(()=>{
       const user=document.querySelector('section:nth-last-child(2) .ds-user-message');
       const reply=document.querySelector('section:last-child .ds-message');

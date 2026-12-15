@@ -1,5 +1,5 @@
 // Scoped to a fresh Gemini app document. Never interact with the Google sign-in UI.
-export function bindGemini({home, binding}) {
+export function bindGemini({home, binding, path:expectedPath, archive}) {
   const clean = value => (value || '').replace(/\s+/g, ' ').trim();
   const hidden = '[hidden],[inert],[aria-hidden="true"]';
   const visible = node => node.isConnected && !node.closest(hidden) && node.getClientRects().length &&
@@ -79,7 +79,10 @@ export function bindGemini({home, binding}) {
     query.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
     query.querySelectorAll('p,div').forEach(el => el.append('\n'));
     if (clean(query.textContent) !== clean(pending)) return {status:'changed'};
-    const reply = replies[0];
+    return readBody(replies[0]);
+  }
+
+  function readBody(reply) {
     if (!reply) return waiting('response');
     if (find('[role=alert],.response-error,.error-message', reply).length) return {status:'error'};
     if (!hasReplyActions(reply)) return waiting('actions');
@@ -97,6 +100,7 @@ export function bindGemini({home, binding}) {
       const copy = el.cloneNode(true);
       copy.querySelectorAll('button,[role="button"],script,style,svg,message-actions,citation-chip,source-inline-chip,' + excluded)
         .forEach(node => node.remove());
+      globalThis.__bffdRenderer?.math(copy);
       copy.querySelectorAll('br').forEach(node => node.replaceWith('\n'));
       copy.querySelectorAll('pre,code,blockquote').forEach(node=>{
         if (/【表情[：:]/.test(node.textContent))
@@ -171,6 +175,20 @@ export function bindGemini({home, binding}) {
     send.click();
     return {status:'sent'};
   };
+  if (archive) {
+    // Only compare a saved public review with its original topic. Do not
+    // return the question, the reply or any links from the user's account.
+    if (location.origin!==home || initial!==expectedPath || !/^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]{1,128}$/.test(initial))
+      return {status:'changed'};
+    const user=one(find('user-query')), reply=one(find('model-response'));
+    if (!user || !reply) return {status:'loading'};
+    const prompt=clean(user.querySelector('.query-text,user-query-content .user-query-text')?.textContent);
+    if (!prompt) return {status:'loading'};
+    if (!archive.topic || !prompt.includes(clean(archive.topic)) || !prompt.includes('点评')) return {status:'different'};
+    const result=readBody(reply);
+    if (result.status!=='answer') return {status:'loading'};
+    return {status: result.text===archive.review ? 'matched' : 'different'};
+  }
   if (!binding) return perform;
   if (location.origin !== home) return false;
   globalThis.__bffd = {binding, perform};

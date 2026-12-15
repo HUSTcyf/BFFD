@@ -16,16 +16,20 @@ python -m unittest discover
 
 ### 控制台、浏览器驱动和进程联调
 
-开发测试需要 Node.js 20+、Chrome、中文字体和开发依赖。日常使用扩展无需安装 Playwright。下面是 Windows PowerShell 命令。其他终端可用 `npm`。
+完整开发依赖需要 Node.js 22.12+。浏览器联调还需要 Chrome 和中文字体。日常使用扩展只需 Node.js 20+，无需安装 Playwright。以下命令使用 Windows PowerShell，其他终端可用 `npm`。
 
 ```powershell
 npm.cmd ci --prefix browser
+npm.cmd run build:markdown --prefix browser
+git diff --exit-code -- web/vendor
 node docs/stickers/probe.mjs
 npm.cmd test --prefix browser
 $env:BFFD_CHROME_TESTS = '1'
 python -m unittest discover
 Remove-Item Env:BFFD_CHROME_TESTS
 ```
+
+`build:markdown` 会在 `web/vendor/` 重建静态资源。没有升级依赖时，重建不应产生差异。表情测试会打印本次专用的临时目录，核对完图片后可以清理该目录。测试不需要删除 `runs/` 或 `runs/.before-resume/`。
 
 Chrome 位于自定义目录时用 `BFFD_CHROME` 指定程序的完整路径。普通回归默认跳过通过命令行加载扩展的用例。要验证真实扩展，另备支持加载未打包扩展的 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)。将示例路径改为测试浏览器路径。
 
@@ -48,7 +52,11 @@ Remove-Item Env:BFFD_EXTENSION_CHROME, Env:BFFD_EXTENSION_IDLE
 
 ```powershell
 node --test --test-name-pattern="DeepSeek 同一原页|DeepSeek 回显持续|DeepSeek 读回期间|DeepSeek 缩略图|提交后回执丢失|ChatGPT 四个入口" browser/test/chat.test.mjs browser/test/uploads.test.mjs
-node --test --test-name-pattern="第三轮恢复只核对原图" browser/test/extension.test.mjs
+node --test --test-name-pattern="第三轮恢复只核对原图|旧消息停在视口" browser/test/extension.test.mjs
+node --test --test-name-pattern="后台停在旧回答|旧历史重新挂载|长回复操作栏|按本地轮次核对" browser/test/chat.test.mjs browser/test/resume.test.mjs
+node --test --test-name-pattern="DeepSeek 引用|来源悬浮层|行内引用|官网公式边界" browser/test/chat.test.mjs browser/test/ui.test.mjs
+node --test --test-name-pattern="采集悬浮来源期间|排版详情晚到|旧正文多出空白" browser/test/chat.test.mjs browser/test/ui.test.mjs browser/test/extension.test.mjs
+python -B -m unittest tests.test_browser.BrowserTests.test_pinned_relay_losing_click_receipt_needs_a_new_reply_before_resume
 ```
 
 | 场景 | 应看到的结果 |
@@ -57,8 +65,13 @@ node --test --test-name-pattern="第三轮恢复只核对原图" browser/test/ex
 | DeepSeek 缩略图超过 5 秒才出现 | 等待图片加载和预览稳定，原图只上传一次 |
 | 提交后暂时出现识图占位或部分提问 | 继续核对同一原页，完整提问、回答和操作栏稳定后才进入下一轮 |
 | 回显持续不符、切换会话、刷新或额外发言 | 不转发错误内容。持续不符用尽原等待时间，换页等明确异常直接停止 |
-| 点击后的回执丢失 | 不返回「明确未发送」标记，也不重复点击 |
+| 两站绑定后进入提交阶段，回执丢失 | 记录待核对的提问摘要，不标为「明确未发送」。只看到旧回答时拒绝继续，补回新回答后清除摘要 |
+| 旧记录在引用编号前后多出空白 | 编号与原始网址仍一一对应。只读更新保留原页和草稿 |
+| 悬浮来源加载期间正文又被改写 | 放弃旧候选，重新核对最新正文。提问只发送一次 |
+| 切到「原文」后网页卡片才到达 | 保持原文模式，点击「排版」后显示已加载的原生结构 |
 | 第 3 轮复用原表情草稿 | 核对期间不点击、不上传，继续后只提交一次，读回后切到下一位 |
+| 官网页面停在旧回答，滚到底部才显示新消息 | 在本会话的滚动容器内定位末条，不点击复制，不覆盖系统剪贴板，不重复提交 |
+| 两边只显示末尾，历史条数增加或减少 | 用本地轮次和已绑定的两站最新问答恢复。已提交却仍只有旧回答时禁止再次发送 |
 
 检查测试汇总里的 `skipped`。没有设置测试浏览器时，扩展用例会跳过，无法据此确认真实扩展已加载。
 
@@ -72,9 +85,10 @@ node --test --test-name-pattern="第三轮恢复只核对原图" browser/test/ex
 | 收尾标记、记忆、手机复制和长文定位 | [test_convergence.py](../tests/test_convergence.py)、[test_regressions.py](../tests/test_regressions.py) |
 | 原会话同步、补回末轮、只在下一方续聊 | [test_resume.py](../tests/test_resume.py)、[resume.test.mjs](../browser/test/resume.test.mjs) |
 | 双站消息识别、临时地址、长文、按钮与重复提交 | [chat.test.mjs](../browser/test/chat.test.mjs) |
+| 按官网 ID 复查、旧排版映射、公式与来源、原文切换 | [extension.test.mjs](../browser/test/extension.test.mjs)、[ui.test.mjs](../browser/test/ui.test.mjs)、[test_browser.py](../tests/test_browser.py) |
 | 检查只读、开局清空、验证页、Gemini 完成信号与超时诊断 | [connection.test.mjs](../browser/test/connection.test.mjs) |
 | 配对授权、断线、重复首页、长文转发与三站复用 | [channel.test.mjs](../browser/test/channel.test.mjs)、[extension.test.mjs](../browser/test/extension.test.mjs) |
-| 选题、隐私过滤、独立交卷和点评 | [test_gemini.py](../tests/test_gemini.py)、[test_game.py](../tests/test_game.py) |
+| 选题、记忆摘录筛选、独立交卷、长数字和表格的点评回归 | [test_gemini.py](../tests/test_gemini.py)、[test_game.py](../tests/test_game.py) |
 | 两种草稿、断线重连、手动登录、测速、重置、历史操作和自适应 | [ui.test.mjs](../browser/test/ui.test.mjs) |
 | 真实子进程、管道、工作窗口和临时资料目录 | [test_offline_chrome.py](../tests/test_offline_chrome.py) |
 
@@ -121,6 +135,16 @@ python test_scroll_deepseek.py --current
 
 | 时间与范围 | 观察结果 |
 |---|---|
+| 2026-12-15 · 1.1.18 发布前离线回归 | 从 Git 暂存区导出干净副本。Windows x64、Python 3.11.9、Node.js 24.11.1、Chrome for Testing 160.0.8195.19。Python 185 项、Node 228 项通过，无跳过。含真实扩展配模拟站点，两种先手各接力 10 轮，并覆盖提交回执丢失、来源加载期间改写正文、旧记录空白差异和延迟加载卡片。31 个静态资源及许可证重新构建后逐字节一致。只安装运行依赖的副本完成 90 次本地表情合成和 6 组编码校验。 |
+| 2026-12-15 · 扩展 1.1.18 来源和旧排版 | 在已关联的 7 局中只读核对 22 条回答，3 条更新排版。恢复了 5 个公式和 10 处引用，指向 6 个不同地址。同一编号在不同轮次可以指向不同来源。再次核对后文件哈希未变。390 像素和桌面宽度下验证悬停、键盘聚焦和原文切换。点击仅通过离线拦截的模拟地址验证。 |
+| 2026-12-14 · Gemini 数学对话点评 | 10 轮对话含长整数和表格。隔离副本连续触发两次只请求一次。经授权在官网补发一次，原题和各轮正文未变，控制台显示短评及 500 × 500 表情。另验证最新问答同时匹配新旧两轮时停止恢复。Python 180 项、Node 211 项通过，无跳过 |
+| 2026-12-14 · 扩展 1.1.9 末轮读回 | 用真实扩展和模拟官网验证停在旧消息、加载旧历史、末尾才挂载操作栏及双站只显示部分问答。隔离接力完成 10 轮、9 张表情、1 次点评，窗口保持最小化，未请求置前。Python 178 项、Node 210 项通过，无跳过 |
+| 2026-12-14 · 第 7 轮官网核对 | 原页起初只有第 3、5 轮，用户向下滚动后显示第 7 轮。1.1.9 核对两端最新问答并备份补回该轮，前 6 轮未改。1366 和 390 像素视口均显示下一轮为 DeepSeek。未代用户继续或重发 |
+| 2026-12-14 · 扩展 1.1.8 后台接力 | 隔离 Chrome 加载真实扩展，模拟两站回收旧消息。最小化窗口内跑完 10 轮、9 次表情转发、1 次点评，未请求窗口置前，未重复提交。无头 Chrome 的最小化状态不会自动隐藏文档，因此另测页面隐藏和切至后台时的定时检查。Python 176 项、Node 203 项通过，无跳过 |
+| 2026-12-14 · 第 5 轮读回和恢复 | ChatGPT 原页在提交前后都只有 4 条消息。两组问答由第 1、3 轮变为第 3、5 轮。核对已锁定的双站、原题、对方收到的首轮正文及其余各轮，备份后补回第 5 轮。1366 和 390 像素视口均显示从第 6 轮 DeepSeek 继续。未代用户启动续聊 |
+| 2026-12-14 · 扩展 1.1.7 网页读回 | 隔离 Chrome 加载真实扩展，两种先手各完成 10 轮。模拟 DeepSeek 在读回时卸载前文、重新挂载、只留当前回答和识图占位。覆盖重复提问、替换节点、旧操作栏、禁用按钮、生成恢复和正文变化。Python 176 项、Node 196 项通过，无跳过 |
+| 2026-12-14 · 斗图与历史加载 | 模拟三站和本地控制台，两次附件拦截后从原稿手动恢复。DeepSeek 后四次作答分别只挂载 3、2、3、4 条消息，最后完成 10 轮，各发 5 次，提交 9 张表情，点评一次。另测核对已锁定的历史时最多向上滚动一次，加载后末轮被替换或仍缺前文均停止 |
+| 2026-12-14 · 官网原页只读核对 | 同一 DeepSeek 会话滚动前后能读取的消息从 3 条变为 4 条。备份后补回一轮，核对没有重复。加载 1.1.7 后，两站原页各有两组问答，连续两次与本地四轮记录一致。此项未上传或发送，未启动续聊 |
 | 2026-12-14 · 干净副本验收 | 从 Git 暂存区导出独立副本，先按运行依赖安装并验证 90 次合成、3 个合法和 4 个非法请求，再安装开发依赖。Windows x64、Python 3.11.9、Node.js 24.11.1、Chrome for Testing 160.0.8195.19、扩展 1.1.6。Python 176 项、Node 184 项全部通过，无跳过。使用隔离浏览器和模拟站点 |
 | 2026-12-14 · 网页斗图恢复结果 | 在本地最终记录中核对到第 3 轮已补回，随后从第 4 轮继续。连续两轮建议收尾，状态为已收敛。前三轮表情标记为已提交，末轮和成功保存的 Gemini 点评各有一张本地表情。提交标记不代表模型已理解图片 |
 | 2026-12-14 · DeepSeek 第 3 轮读回 | 官网原页两次核对一致，提问完整匹配。备份后补回 1 条公开回复，保留表情短句和当轮收尾建议，过滤记忆附注。再次同步没有新增回复。1366 和 390 像素视口均显示从第 4 轮 ChatGPT 继续。未向官网重发 |

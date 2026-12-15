@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>大肥鱼与大肥龙 · BFFD</title>
 <link rel="icon" type="image/png" href="assets/logo.png">
+<link rel="stylesheet" href="vendor/katex.min.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -88,6 +89,14 @@
         </div>
         <div class="round-track" id="roundTrack" aria-hidden="true"></div>
       </div>
+      <button type="button" id="threadBtn" class="reset-chat thread-trigger" hidden aria-haspopup="dialog"
+        aria-controls="threadDialog" aria-label="官网原会话" title="查看官网会话 ID、打开原页或更新网页排版">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
+        </svg>
+        <span>官网原会话</span>
+      </button>
       <button type="button" id="resetChatBtn" class="reset-chat" disabled aria-label="重置对话窗口"
         title="清空当前窗口的对话显示、草稿、候选和日志，保留历史、记忆与登录">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4v6h6M3.5 10a8.5 8.5 0 1 1 1.4 7"/></svg>
@@ -108,7 +117,7 @@
           <strong id="resumeTitle"></strong>
           <span id="resumeHint" role="status"></span>
           <input type="url" class="input" id="firstUrl" autocomplete="off" spellcheck="false" maxlength="4096"
-            aria-label="发起方原会话链接（可选）" title="只用于核对当前 Chrome 窗口已打开的会话，不保存链接" hidden>
+            aria-label="发起方原会话链接（可选）" title="只核对当前 Chrome 窗口的原会话，成功后关联正式 ID" hidden>
         </div>
         <div class="resume-actions">
           <button class="btn btn--primary" type="button" id="firstCheckBtn" disabled hidden
@@ -238,7 +247,7 @@
             <details class="web-help">
               <summary>登录、验证与隐私</summary>
               <p>仅在 BFFD 打开的普通 Chrome 中加载扩展。三站共用此窗口和 .bffd-browser/ 登录资料，各自使用独立标签。请勿分享此目录。旧版 Gemini 登录资料仍保留在 .bffd-gemini/。</p>
-              <p>每轮会自动切到发言方的原标签，读回完整回答后再交给下一方。请在扩展管理页重新加载 BFFD，确认版本为 1.1.6 或更高，再连接一次。</p>
+              <p>连接后可以最小化专用 Chrome。扩展在窗口内切换标签，自动定位最新回答，不会主动置前。更新扩展后请重新加载 BFFD，确认版本为 1.1.18 或更高，再连接一次。</p>
               <p>核对官网域名后手动登录或完成验证，保持窗口打开。扩展不接收密码或验证码。检查只确认页面是否可用，同时从 Cloudflare 下载一次测速样本。</p>
               <p>点击「开始对话」会清空两站新会话的草稿和待发附件。公开回复会转发给对方，开启记忆后会发送选中的事实。仅在获准时使用。运行中请勿编辑或切换会话。</p>
               <p>断开扩展或停止对话会释放本机连接，保留窗口和标签。下次连接无需重新安装。</p>
@@ -277,7 +286,7 @@
               </label>
             </div>
             <p id="searchInfo" class="block-desc">联网时请 Gemini 参考公开网页。勾选记忆后另开新对话发送你选中的摘录。候选题需要你选定并点击开始。</p>
-            <p id="reviewInfo" class="block-desc">新开或继续对话时开启，正常结束后会将主题和双方公开发言节选发给 Gemini 点评一次。仅核对历史不会发送。请避免在对话中输入敏感信息。</p>
+            <p id="reviewInfo" class="block-desc">新开或继续对话时开启，正常结束后会将主题和双方公开发言节选发给 Gemini 点评一次。公开文字不会自动脱敏。仅核对历史不会发送。</p>
             <details class="web-help"><summary>登录遇到问题？</summary>
               <p>点「手动登录 Gemini」，在与双站共用的同一个普通 Chrome 窗口完成 Google 登录。保持标签打开，再点「检查 Gemini」。请勿向 BFFD 提供密码、验证码或 Cookie。遇到限制时请暂停。<a href="https://support.google.com/gemini/answer/13575153?hl=zh-Hans" rel="noopener noreferrer" target="_blank">可用地区 ↗</a></p>
               <p>首次使用如遇「是否关联应用」提示，请在 Gemini 标签页自行选择。出题和点评均不需要关联其他应用。处理后会继续等本次回复，请勿重复发送。</p>
@@ -522,6 +531,19 @@
   </main>
 </div>
 
+<dialog id="threadDialog" class="modal-card thread-dialog" aria-labelledby="threadTitle">
+  <div class="thread-heading">
+    <h2 class="modal-title" id="threadTitle">官网原会话</h2>
+    <button type="button" class="dismiss" id="threadClose" aria-label="关闭原会话面板" autofocus>×</button>
+  </div>
+  <p class="modal-text" id="threadTopic"></p>
+  <div id="threadList" class="modal-hists"></div>
+  <div class="thread-foot">
+    <span id="threadHint" role="status"></span>
+    <button type="button" class="btn btn--ghost btn--sm" id="refreshDisplay">更新网页排版</button>
+  </div>
+</dialog>
+
 <dialog id="deleteDialog" class="modal-card delete-dialog" aria-labelledby="deleteTitle"
   aria-describedby="deleteTopic deleteMeta deleteNote">
   <h2 class="modal-title" id="deleteTitle">删除这条本地会话？</h2>
@@ -596,6 +618,10 @@
 </dialog>
 <div class="toast" id="toast" hidden></div>
 
+<script src="vendor/markdown-it.min.js"></script>
+<script src="vendor/markdown-it-cjk-friendly.min.js"></script>
+<script src="vendor/markdown-math.min.js"></script>
+<script src="reply.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

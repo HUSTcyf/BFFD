@@ -24,6 +24,16 @@ SITES = {
     "deepseek": ("DeepSeek", "https://chat.deepseek.com", "/a/chat/s/"),
     "chatgpt": ("ChatGPT", "https://chatgpt.com", "/c/"),
 }
+THREAD_BASE = {site: origin + prefix for site, (_, origin, prefix) in SITES.items()}
+THREAD_BASE["gemini"] = "https://gemini.google.com/app/"
+
+
+def thread_url(site, thread_id):
+    """只根据站点和正式 ID 重建私人链接，不接收网页传来的任意地址。"""
+    if (site not in THREAD_BASE or not isinstance(thread_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", thread_id)):
+        raise ValueError("官网会话 ID 无效")
+    return THREAD_BASE[site] + thread_id
 
 
 class BrowserError(RuntimeError):
@@ -113,6 +123,14 @@ def open_login(site: str) -> subprocess.Popen:
     return _launch(url)
 
 
+def open_thread(window, site, thread_id):
+    url = thread_url(site, thread_id)
+    if window and window.active():
+        window.request("viewThread", site=site, id=thread_id)
+    else:
+        _launch(url)
+
+
 def _launch(url: str) -> subprocess.Popen:
     # 三站的登录和验证都留在同一份普通 Chrome 资料中。
     chrome = chrome_path()
@@ -155,7 +173,11 @@ class BrowserSession:
         self.proc = None
         self.awaiting_app_choice = False
         self.threads = {}
+        self.thread_ids = {}
+        self.on_thread = None
         self.recovered_vote = False
+        self.layout = None
+        self.frames = None
 
     def __enter__(self):
         if _task_pipes:
@@ -249,7 +271,7 @@ class BrowserSession:
                         raise BrowserError("扩展连接地址无效，已停止。")
                     _launch(url)
                     continue
-                if op not in ("open", "gemini") or "progress" not in reply:
+                if op not in ("open", "gemini", "read", "send") or "progress" not in reply:
                     break
                 if progress:
                     progress(reply["progress"])
@@ -305,6 +327,7 @@ class BrowserSession:
         op = "sync" if plan.get("finishOnly") else "resume"
         result = self.request(op, budget=100, **plan)
         self.threads = result["threads"]
+        self.thread_ids = result.get("threadIds", {})
         self.recovered_vote = result.get("suggestsEnd") is True
         if os.environ.get("BFFD_UI_BROWSER") == "1":
             states = {site: {"status":"ready", "message":"已核对原会话"} for site in SITES}
@@ -314,8 +337,13 @@ class BrowserSession:
             print(STATE_PREFIX + json.dumps(states), flush=True)
         return result["extra"]
 
-    def submit(self, spec, text, *, first=False, draft=None, attachments=None):
+    def submit(self, spec, text, *, first=False, draft=None, attachments=None, on_submitting=None):
+        def progress(event):
+            if on_submitting and event == {"stage":"submitting"}:
+                on_submitting()
+
         result = self.request("send", site=spec.name.lower(), text=text,
+                              reportSubmit=on_submitting is not None, progress=progress,
                               budget=95 if attachments or os.environ.get("BFFD_UPLOAD_KEY") else 35,
                               **({"attachments":attachments} if attachments else {}))
         if type(result.get("uploaded")) is int and result["uploaded"] > 0:
@@ -323,9 +351,31 @@ class BrowserSession:
         return True
 
     def receive(self, src, dst, timeout, prompt, closing, remaining):
-        reply = self.request("read", site=src.name.lower(), timeout=timeout, budget=timeout + 10)
+        site = src.name.lower()
+        stages = {"previous":"仍显示上一条回答，等待本轮提问", "prompt":"等待本轮提问显示",
+                  "window":"等待最新问答显示", "response":"已看到提问，等待回答",
+                  "busy":"官网正在生成", "body":"等待回答正文", "alignment":"核对本轮提问",
+                  "actions":"等待回答操作栏", "answer":"已检测到完成，确认正文稳定"}
+
+        def progress(event):
+            if not isinstance(event, dict) or not isinstance(event.get("stage"), str):
+                return
+            if (self.on_thread and site not in self.thread_ids and event.get("threadId")
+                    and event["stage"] in ("response", "actions", "answer")):
+                self.on_thread(site, event.get("thread"), event["threadId"])
+            if detail := stages.get(event["stage"]):
+                hidden = " · 后台" if event.get("hidden") is True else ""
+                followed = "已定位到底部，" if event.get("followed") is True else ""
+                print(f"  [读回] {src.name}{hidden} · {followed}{detail}", flush=True)
+
+        reply = self.request("read", site=site, timeout=timeout, budget=timeout + 10,
+                             reportStage=True, progress=progress)
+        self.layout = reply.get("layout")
+        self.frames = reply.get("frames")
         if reply.get("thread"):
-            self.threads[src.name.lower()] = reply["thread"]
+            self.threads[site] = reply["thread"]
+            if reply.get("threadId"):
+                self.thread_ids[site] = reply["threadId"]
         return reply["text"], None, reply["text"]
 
 

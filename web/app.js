@@ -12,10 +12,12 @@
   // 记忆卡片的类别顺序和配色（和 memory.py 的四类对齐）
   const CATS = ['角色', '设定', '风格', '事件'];
 
+  const runLink = () => /^#run=(\d{8}-\d{6}(?:-\d{6})?)(?:&round=([1-9]\d{0,8}))?$/.exec(location.hash);
+  let initialLink = runLink();
   const S = {
     state: null, // /api/state 的返回
     view: 'chat', // chat | settings
-    runId: null, // 当前选中的历史记录 id；null = 看最新那条
+    runId: initialLink?.[1] || null,
     starting: null, // /api/start 已受理，但子进程还没有写出新记录
     composeDraft: location.hash === '#new', // 重置后的空白页可刷新
     pollTimer: null,
@@ -304,6 +306,9 @@
     const checking = browser?.checking || S.action === 'check' ||
       (web && job?.running && job.mode === 'browser' && (!Object.keys(sites).length || verifying));
     const locked = !!(S.disconnected || job?.running || S.action || checking || !config || S.state?.gemini?.phase);
+    $('threadBtn').disabled = locked;
+    $('refreshDisplay').disabled = locked || !web || !browser?.window_open;
+    for (const b of $('threadList').querySelectorAll('[data-open-thread]')) b.disabled = locked;
     const ready = Object.keys(SPEAKER).filter((k) => sites[k]?.status === 'ready').length;
     const onlyDraft = !browser?.setup && ready < 2 && Object.keys(SPEAKER).every(k =>
       sites[k]?.status === 'ready' || (sites[k]?.status === 'draft' && !sites[k].history));
@@ -581,6 +586,8 @@
     txt.textContent = label;
 
     $('topicCard').classList.toggle('is-empty', !run);
+    if ($('threadDialog').open && $('threadDialog').dataset.run!==run?.id) $('threadDialog').close();
+    $('threadBtn').hidden = !run?.revision || !Object.keys(run.threads || {}).length && !run.thread_ids?.gemini;
     $('topicTitle').title = run?.topic || '';
     $('topicMeta').title = run?.id || '';
     if (!run) {
@@ -623,6 +630,26 @@
   let streamWidth = 0;
   let streamHeight = 0;
   let displayedRun = null;
+  let frameCache;
+  const rawReplies = new Set();
+
+  // Load the selected record's visual structure separately from polling.
+  function getFrames(run,i) {
+    const message=run.messages[i];
+    if (message.frames || !message.has_frames) return message.frames;
+    if (!/^\d{8}-\d{6}(?:-\d{6})?$/.test(run.id)) return;
+    if (frameCache?.id!==run.id || frameCache.revision!==run.revision) {
+      const entry=frameCache={id:run.id,revision:run.revision};
+      api('/api/runs/'+run.id).then(detail=>{
+        if (frameCache!==entry || currentRun()?.id!==run.id || currentRun()?.revision!==entry.revision ||
+            detail.id!==run.id) return;
+        entry.messages=detail.messages;
+        renderStream();
+      }).catch(()=>{ entry.messages=[]; });
+    }
+    const match=frameCache.messages?.[i];
+    if (match?.text===message.text && match.round===message.round) return match.frames;
+  }
 
   function fitStream() {
     const box = $('stream');
@@ -634,7 +661,7 @@
 
   function withSticker(run, message, slot) {
     const meta = message.sticker;
-    const original = {text:esc(message.text), image:''};
+    const original = {text:message.text, image:''};
     if (!meta || !/^[0-9]{8}-[0-9]{6}(?:-[0-9]{6})?$/.test(run.id) ||
         !/^(?:[1-9][0-9]{0,8}|review)$/.test(slot)) return original;
     if (meta.status==='text' || meta.missing) {
@@ -647,7 +674,7 @@
     const url = '/api/runs/'+run.id+'/stickers/'+slot+'.png';
     const text = String(message.text).replace(/\n【表情[：:]([^】\n]+)】$/, (line,caption)=>
       caption===meta.caption ? '' : line).trimEnd();
-    return {text:esc(text),image:`<figure class="sticker">
+    return {text,image:`<figure class="sticker">
       <a href="${url}" download="bffd-${slot}.png" title="下载表情">
         <img width="500" height="500" loading="lazy" src="${url}" alt="表情 · ${esc(meta.caption)}">
       </a><figcaption class="sticker-caption">${status[meta.status]}</figcaption></figure>`};
@@ -659,7 +686,11 @@
     const runId = run?.id || null;
     const oldTop = box.scrollTop;
     const changed = displayedRun !== runId;
-    if (changed) streamProgress = 1;
+    if (changed) {
+      streamProgress = 1;
+      frameCache = null;
+      rawReplies.clear();
+    }
     displayedRun = runId;
     $('viewChat').classList.toggle('is-empty', !run);
 
@@ -703,12 +734,16 @@
 
       if (m.round !== lastRound && m.round > 0) {
         lastRound = m.round;
-        parts.push(`<div class="round-sep">第 ${m.round} 轮</div>`);
+        parts.push(`<div class="round-sep" data-round="${esc(m.round)}">第 ${esc(m.round)} 轮</div>`);
       }
 
       const sp = SPEAKER[m.speaker] || SPEAKER.deepseek;
       const isLatest = i === latestIdx;
       const content = withSticker(run,m,m.round);
+      const frames = getFrames(run,i);
+      const plain = rawReplies.has(i);
+      const body = plain ? esc(m.text) : window.renderReply?.(content.text,m.layout,frames) ?? esc(content.text);
+      const visual = frames?.length || m.layout?.length ? '<span title="来自网页的文字、布局和矢量图形">网页排版</span>' : '';
       parts.push(`
         <div class="msg msg--${esc(m.speaker)}${isLatest ? ' is-latest' : ''}">
           <img class="msg-avatar" src="${sp.avatar}" alt="${esc(sp.name)}">
@@ -717,12 +752,14 @@
               <span class="msg-name">${esc(sp.name)}</span>
               <span>${esc(sp.sub)}</span>
               <span>${fmtTime(m.ts)}</span>
+              ${visual}
+              <button type="button" class="reply-source" data-index="${i}" aria-pressed="${plain}" title="切换网页排版和原始正文">${plain ? '排版' : '原文'}</button>
               ${m.recovered ? '<span class="msg-end">官网补回</span>' : ''}
               ${m.sealed ? '<span class="msg-end">独立交卷</span>' :
                 m.suggests_end ? '<span class="msg-end">建议收尾</span>' :
                 isLatest ? '<span class="msg-new">最新</span>' : ''}
             </div>
-            <div class="msg-bubble">${content.text}</div>${content.image}
+            <div class="msg-bubble">${body}</div>${content.image}
           </div>
         </div>`);
     });
@@ -758,12 +795,20 @@
       const content = withSticker(run,run.review,'review');
       parts.push(`<aside class="cat-review"><span class="cat-face" aria-hidden="true"></span>
         <div><b>猫娘 · Gemini ${done ? '点评' : '未完成点评'}</b>
-        <p>${done ? content.text : esc(run.review.error)}</p>${done ? content.image : ''}</div></aside>`);
+        <p>${done ? (window.renderReplyInline?.(content.text) ?? esc(content.text)) : esc(run.review.error)}</p>${done ? content.image : ''}</div></aside>`);
     }
     box.innerHTML = parts.join('');
 
     if (streamProgress === 1) fitStream();
     else box.scrollTop = oldTop;
+    if (initialLink?.[1] === runId && initialLink[2]) {
+      const target = box.querySelector(`[data-round="${initialLink[2]}"]`);
+      if (target) {
+        box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - 8;
+        streamProgress = box.scrollTop / Math.max(1,box.scrollHeight-box.clientHeight);
+      }
+    }
+    if (frameCache?.id!==runId || frameCache.messages) initialLink = null;
   }
 
   function renderMemory() {
@@ -1093,6 +1138,74 @@
       S.action = '';
       renderConnection();
       if (S.runId && S.runId !== run.id && !S.composeDraft) syncSelection();
+    }
+  }
+
+  // This dialog never accepts a URL or text as a destination. The server
+  // resolves the saved provider ID against the selected record's revision.
+  const siteNames = {deepseek:'DeepSeek',chatgpt:'ChatGPT',gemini:'Gemini 点评'};
+  function renderThreads(run) {
+    $('threadDialog').dataset.run=run.id;
+    $('threadTopic').textContent = run.topic;
+    const ids = run.thread_ids || {};
+    $('threadList').innerHTML = Object.entries(siteNames).map(([site,name])=>{
+      if (!run.threads?.[site] && !ids[site] && !(site==='gemini' && run.review?.status==='done')) return '';
+      const id = typeof ids[site]==='string' && /^[A-Za-z0-9_-]{1,128}$/.test(ids[site]) ? ids[site] : '';
+      const icon = site==='gemini' ? '<span class="cat-face" aria-hidden="true"></span>' :
+        `<img src="${SPEAKER[site].avatar}" alt="">`;
+      return `<div class="modal-hist thread-item">${icon}
+        <div><b>${name}</b>${id ? `<code>${esc(id)}</code>` :
+          '<small>尚未关联，请打开官网原页后更新排版</small>'}</div>
+        ${id ? `<div>
+          <button type="button" data-copy-thread="${site}" aria-label="复制 ${name} 会话 ID">复制 ID</button>
+          <button type="button" data-open-thread="${site}" aria-label="打开 ${name} 原会话">打开 ↗</button>
+        </div>` : ''}
+      </div>`;
+    }).join('');
+    $('refreshDisplay').hidden = !Object.keys(run.threads || {}).length;
+  }
+
+  async function viewThread(site) {
+    const run=currentRun();
+    if (!run || S.action || !run.thread_ids?.[site]) return;
+    S.action='view-thread';
+    renderConnection();
+    try {
+      await api('/api/runs/open',{id:run.id,revision:run.revision,site});
+      $('threadHint').textContent=`已在 BFFD 的 Chrome 窗口打开 ${siteNames[site]} 原会话。`;
+    } catch (e) {
+      $('threadHint').textContent=e.message;
+    } finally {
+      S.action='';
+      renderConnection();
+    }
+  }
+
+  async function updateDisplay() {
+    const run=currentRun();
+    if (!run || S.action || $('refreshDisplay').disabled) return;
+    S.action='refresh-display';
+    $('threadHint').textContent='正在从官网原页核对已保存的回答…';
+    renderConnection();
+    let status;
+    try {
+      const result=await api('/api/runs/refresh',{id:run.id,revision:run.revision});
+      await refresh();
+      status = result.supported ?
+        `已核对 ${result.matched}/${result.total} 条，更新 ${result.updated} 条排版。` :
+        '请在 Chrome 重新加载 BFFD 1.1.18 或更新版本后再读取排版。';
+      if (result.linked) status+=`已关联 ${result.linked} 个官网会话。`;
+      if (result.supported && result.total>result.matched)
+        status+='未匹配的回答保留原样。可先打开原页，等消息显示后再更新。';
+    } catch (e) {
+      status=e.message;
+    } finally {
+      S.action='';
+      if ($('threadDialog').open && currentRun()?.id===run.id) {
+        renderThreads(currentRun());
+        $('threadHint').textContent=status;
+      } else toast(status);
+      renderConnection();
     }
   }
 
@@ -1482,6 +1595,36 @@
 
   function bind() {
     const stream = $('stream');
+    window.addEventListener('hashchange', () => {
+      const link = runLink();
+      if (!link || !S.state || S.state.job?.running || !S.state.runs.some(r=>r.id===link[1])) return;
+      initialLink = link;
+      S.runId = link[1];
+      leaveDraft();
+      switchView('chat');
+      renderAll();
+    });
+    stream.addEventListener('click', event => {
+      const button = event.target.closest('.reply-source');
+      if (!button) return;
+      const run = currentRun();
+      const index = Number(button.dataset.index);
+      const message = confirmedMessages(run)[index];
+      const bubble = button.closest('.msg-col').querySelector('.msg-bubble');
+      const plain = button.getAttribute('aria-pressed') !== 'true';
+      const top = button.getBoundingClientRect().top;
+      if (plain) {
+        rawReplies.add(index);
+        bubble.textContent = message.text;
+      } else {
+        rawReplies.delete(index);
+        const {text} = withSticker(run,message,message.round);
+        bubble.innerHTML = window.renderReply?.(text,message.layout,getFrames(run,index)) ?? esc(text);
+      }
+      button.setAttribute('aria-pressed',String(plain));
+      button.textContent = plain ? '排版' : '原文';
+      stream.scrollTop += button.getBoundingClientRect().top - top;
+    });
     stream.addEventListener('scroll', () => {
       // 布局变动也会产生滚动事件，等 ResizeObserver 恢复位置后再记下进度。
       if (stream.clientWidth !== streamWidth || stream.clientHeight !== streamHeight) return;
@@ -1545,6 +1688,28 @@
     };
 
     // 历史列表
+    $('threadBtn').onclick = () => {
+      const run=currentRun();
+      if (!run) return;
+      renderThreads(run);
+      $('threadHint').textContent = webMode() && S.state.browser?.window_open ?
+        '只核对已有回答并补充排版，不发送消息。' : '更新排版需在 PC 网页模式连接扩展。';
+      $('threadDialog').showModal();
+    };
+    $('threadClose').onclick = () => $('threadDialog').close();
+    $('refreshDisplay').onclick = updateDisplay;
+    $('threadList').onclick = async e => {
+      const button = e.target.closest('button');
+      if (!button) return;
+      if (button.dataset.openThread) return viewThread(button.dataset.openThread);
+      const site=button.dataset.copyThread;
+      try {
+        await navigator.clipboard.writeText(currentRun().thread_ids[site]);
+        $('threadHint').textContent=`已复制 ${siteNames[site]} 会话 ID。`;
+      } catch {
+        $('threadHint').textContent='请直接选中会话 ID 复制。';
+      }
+    };
     $('deleteCancel').onclick = () => $('deleteDialog').close();
     $('deleteConfirm').onclick = deleteRun;
     $('deleteDialog').onclose = () => { deleteTarget = null; };
